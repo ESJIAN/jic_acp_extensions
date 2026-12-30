@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ACP Agent (嘉立创EDA)</title>
+  <style>/*__STYLES_BUNDLE__*/</style>
+</head>
+<body>
+  <div class="app">
+    <!-- ZONE 1: 2-Row Topbar -->
+    <header class="topbar">
+      <div class="topbar-row">
+        <div class="preset-select-wrap">
+          <span id="dot-agent" class="dot" title="Agent 状态"></span>
+          <button id="presetSelect" type="button" aria-expanded="false" aria-controls="presetPopover" title="选择并启动 Agent">
+            <span id="presetLabel">等待 Bridge</span><span id="presetArrow"></span>
+          </button>
+          <div id="presetPopover" class="popover left">
+            <div class="popover-title">选择并启动 Agent</div>
+            <div id="presetList"></div>
+            <button id="presetSettings" class="popover-item" type="button">自定义命令 / Bridge 设置</button>
+          </div>
+          <button id="btn-top-connect" class="btn secondary sm" type="button" title="连接或启动当前预设">连接</button>
+        </div>
+        <div class="topbar-actions">
+          <button id="btn-dock-right" class="icon-btn" type="button" title="切换停靠位置（贴最右边缘 / 避开右侧属性栏）" aria-label="切换停靠位置"></button>
+          <button id="btn-theme-toggle" class="icon-btn" type="button" title="切换主题（深色 / 浅色 / 跟随系统）" aria-label="切换主题"></button>
+          <button id="btn-open-logs" class="icon-btn" type="button" title="运行日志" aria-label="运行日志"></button>
+          <button id="btn-toggle-cfg" class="icon-btn" type="button" title="设置" aria-label="设置"></button>
+        </div>
+      </div>
+      <div class="meta-bar">
+        <div class="meta-badges">
+          <span class="badge"><span id="dot-bridge" class="dot"></span>Bridge</span>
+          <span class="badge"><span id="dot-eda" class="dot"></span><span id="txt-eda">EDA</span></span>
+          <span class="badge"><span id="txt-agent">connecting</span></span>
+        </div>
+        <span class="badge version">v0.3.1</span>
+      </div>
+    </header>
+
+    <!-- ZONE 2: JLCEDA Selection & Context Panel -->
+    <section class="context-panel">
+      <div class="context-head">
+        <span id="sel-title" class="context-title">选区: 0 图元</span>
+        <div class="context-controls">
+          <label class="checkbox-inline" title="提问时附带鼠标选中的精确图元">
+            <input id="chk-attach" type="checkbox" checked /> 选区
+          </label>
+          <label class="checkbox-inline highlight-setting" title="默认开启：原理图附带所有元件及引脚网络连接表；PCB 附带所有器件布局、网络连接、走线/过孔/覆铜全量信息">
+            <input id="chk-full-doc" type="checkbox" checked /> 全局图纸
+          </label>
+          <button id="btn-clear-hl" class="icon-btn bordered" type="button" title="清除画布红色高亮标记" aria-label="清除标记"></button>
+          <button id="btn-refresh-sel" class="icon-btn bordered" type="button" title="刷新当前选区与图纸摘要" aria-label="刷新选区"></button>
+        </div>
+      </div>
+      <div id="chipList" class="chip-list">
+        <span class="sel-empty">未单独框选图元（提问时仍会按开关默认附带全局图纸拓扑）。</span>
+      </div>
+      <div id="inspectorBox" class="inspector-box">
+        <div class="inspector-bar">
+          <span id="inspectorTitle" class="inspector-title">图元详情</span>
+          <div class="inspector-actions">
+            <button id="btn-inspector-locate" class="btn secondary sm" type="button"></button>
+            <button id="btn-inspector-close" class="icon-btn" type="button" title="收起详情" aria-label="收起详情"></button>
+          </div>
+        </div>
+        <pre id="inspectorPre" class="inspector-pre"></pre>
+      </div>
+    </section>
+
+    <!-- ZONE 3: Chat Stream + Right Turn Navigator Rail -->
+    <main class="chat-stage">
+      <div id="chatStream" class="chat-stream"></div>
+      <div id="turnRail" class="turn-rail" aria-label="对话轮次导航"></div>
+      <button id="btnScrollBottom" class="scroll-bottom-btn" type="button"></button>
+    </main>
+
+    <!-- ZONE 4: Rounded Bottom Composer + Popovers -->
+    <section class="composer-area">
+      <div id="plusPopover" class="popover left">
+        <div class="popover-title">上下文与快捷提示</div>
+        <button id="pop-toggle-sel" class="popover-item" type="button">
+          <span class="popover-item-left">附带当前选区</span>
+          <span id="pop-sel-state" class="popover-item-sub">开</span>
+        </button>
+        <button id="pop-toggle-full" class="popover-item" type="button">
+          <span class="popover-item-left">附带全局原理图 / PCB</span>
+          <span id="pop-full-state" class="popover-item-sub">开</span>
+        </button>
+        <button id="pop-refresh-sel" class="popover-item" type="button">
+          <span class="popover-item-left">立即刷新选区与图纸</span>
+        </button>
+        <div class="popover-sep"></div>
+        <button class="popover-item" type="button" data-quick-prompt="请结合全局电路拓扑，分析当前选中元件在电路中的具体作用、关键参数和外围连接。">
+          <span class="popover-item-left">选中器件参数与作用解析</span>
+        </button>
+        <button class="popover-item" type="button" data-quick-prompt="请对当前原理图做一次电气连接检查，重点排查电源/地网络、悬空引脚与常见设计隐患。">
+          <span class="popover-item-left">原理图电气检查</span>
+        </button>
+        <button class="popover-item" type="button" data-quick-prompt="请评审当前 PCB 的器件布局、关键网络线宽、过孔和覆铜设计，给出改进建议。">
+          <span class="popover-item-left">PCB 布局走线评审</span>
+        </button>
+      </div>
+
+      <div id="permPopover" class="popover left">
+        <div class="popover-title">权限与工具执行</div>
+        <div class="popover-item" style="cursor:default;flex-direction:column;align-items:flex-start;gap:2px;">
+          <span>当前模式：按 ACP 权限卡片确认</span>
+          <span class="popover-item-sub">Agent 调用写操作工具时会在消息流中弹出授权卡片（允许一次 / 始终允许 / 拒绝）。</span>
+        </div>
+        <div class="popover-sep"></div>
+        <button id="pop-open-settings" class="popover-item" type="button">
+          <span class="popover-item-left">打开 MCP 与 Agent 设置…</span>
+        </button>
+      </div>
+
+      <div id="modelPopover" class="popover right">
+        <div class="popover-title">切换模型</div>
+        <div id="modelPopoverList"></div>
+      </div>
+
+      <div id="ctxUsagePopover" class="popover right" style="min-width:236px;">
+        <div class="popover-title">上下文占用估算</div>
+        <div class="ctx-meter-bar"><div id="ctxMeterFill" class="ctx-meter-fill" style="width:0%"></div></div>
+        <div class="ctx-kv"><span>会话历史</span><span id="ctxValHistory">0</span></div>
+        <div class="ctx-kv"><span>当前输入</span><span id="ctxValInput">0</span></div>
+        <div class="ctx-kv"><span>选区与图纸</span><span id="ctxValContext">0</span></div>
+        <div class="ctx-kv" style="font-weight:600;color:var(--text-primary);"><span>合计 / 估算上限</span><span id="ctxValTotal">0 / 128k</span></div>
+        <div class="popover-sep"></div>
+        <button id="pop-new-session-ctx" class="popover-item" type="button">
+          <span class="popover-item-left" style="color:var(--accent);">+ 开启新会话释放上下文</span>
+        </button>
+      </div>
+
+      <div class="composer-box">
+        <textarea id="inp-prompt" placeholder="选中任意元件后直接问“这个元件在电路里起什么作用？”（Enter 发送，Shift+Enter 换行）…"></textarea>
+        <div class="composer-toolbar">
+          <div class="toolbar-group">
+            <button id="btnPlusMenu" class="tool-icon-btn" type="button" title="上下文与快捷提示" aria-label="上下文与快捷提示">
+              <span id="iconPlusWrap"></span>
+              <span id="attachDot" class="attach-dot"></span>
+            </button>
+            <button id="btnPermMenu" class="tool-icon-btn" type="button" title="权限说明与设置" aria-label="权限说明"></button>
+          </div>
+          <div class="toolbar-group">
+            <button id="btnModelMenu" class="model-pill" type="button" title="切换当前模型" style="display:none;">
+              <span id="modelPillLabel" class="model-pill-label">默认模型</span>
+              <span id="modelPillChev"></span>
+            </button>
+            <div id="statusRingWrap" class="status-ring-wrap" title="上下文占用估算" role="button" tabindex="0" aria-label="上下文占用估算">
+              <svg width="18" height="18" viewBox="0 0 20 20" style="transform:rotate(-90deg);">
+                <circle class="ring-bg" cx="10" cy="10" r="8.5"></circle>
+                <circle id="ctxRingFg" class="ring-fg" cx="10" cy="10" r="8.5" stroke-dasharray="53.41" stroke-dashoffset="53.41"></circle>
+              </svg>
+            </div>
+            <button id="btn-cancel" class="send-circle-btn stop" type="button" title="停止当前生成" aria-label="停止" style="display:none;"></button>
+            <button id="btn-send" class="send-circle-btn" type="button" title="发送 (Enter)" aria-label="发送"></button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ZONE 5: Obsidian-Style Bottom Session Tab Bar -->
+    <footer class="obs-bottom-bar">
+      <div id="obsTabStrip" class="obs-tab-strip"></div>
+      <div class="obs-bar-actions">
+        <button id="btnNewGroup" class="icon-btn" type="button" title="新建会话分组" aria-label="新建分组"></button>
+        <button id="btnNewTab" class="icon-btn" type="button" title="新建会话标签" aria-label="新建会话"></button>
+        <button id="btnHistory" class="icon-btn" type="button" title="历史会话管理" aria-label="历史会话"></button>
+      </div>
+
+      <div id="obsHistoryPopover" class="history-popover">
+        <div class="history-head">
+          <div class="history-search-wrap">
+            <span id="iconHistSearch"></span>
+            <input id="inpHistorySearch" type="search" placeholder="搜索会话标题或消息…" />
+          </div>
+          <div class="history-filters">
+            <button id="fltCurrentDoc" class="filter-chip active" type="button">当前图纸</button>
+            <button id="fltAllDocs" class="filter-chip" type="button">全部图纸</button>
+          </div>
+        </div>
+        <div id="historyList" class="history-list"></div>
+      </div>
+    </footer>
+
+    <!-- Full-Screen Overlay: Settings Drawer -->
+    <div id="settingsDrawer" class="drawer-overlay" role="dialog" aria-label="插件设置">
+      <div class="drawer-head">
+        <div class="drawer-title"><span id="iconSetTitle"></span><span>ACP 设置</span></div>
+        <button id="btnCloseSettings" class="icon-btn" type="button" title="关闭设置" aria-label="关闭设置"></button>
+      </div>
+      <div class="drawer-body">
+        <div id="preset-row" class="preset-row">
+          <span style="font-size:11px;color:var(--text-muted);">CLI 预设: 连接 Bridge 后自动加载…</span>
+        </div>
+        <div class="form-row">
+          <label for="inp-ws">Bridge 地址</label>
+          <input id="inp-ws" type="text" value="ws://127.0.0.1:49630" />
+        </div>
+        <div class="form-row">
+          <label for="inp-cmd">CLI 命令</label>
+          <input id="inp-cmd" type="text" placeholder="例如 agy / codex-acp / claude-agent-acp" />
+        </div>
+        <div class="form-row">
+          <label for="inp-args">启动参数</label>
+          <input id="inp-args" type="text" placeholder="例如 acp" />
+        </div>
+        <div class="form-row">
+          <label for="inp-cwd">工作目录</label>
+          <input id="inp-cwd" type="text" placeholder="可选" />
+        </div>
+        <div id="model-row" class="form-row" style="display:none;">
+          <label for="sel-model">当前模型</label>
+          <select id="sel-model"></select>
+        </div>
+        <div class="form-row">
+          <label for="sel-dock">默认位置</label>
+          <select id="sel-dock">
+            <option value="right" selected>靠右停靠 · 贴最右边缘（默认推荐）</option>
+            <option value="right-beside-props">靠右停靠 · 避开右侧属性面板</option>
+            <option value="left">靠左停靠</option>
+            <option value="center">居中悬浮</option>
+          </select>
+        </div>
+        <div class="form-row">
+          <label for="sel-theme">界面主题</label>
+          <select id="sel-theme">
+            <option value="dark">深色 (Dark)</option>
+            <option value="light">浅色 (Light)</option>
+            <option value="system">跟随系统 (System)</option>
+          </select>
+        </div>
+        <div class="cfg-checks">
+          <label class="checkbox-inline highlight-setting">
+            <input id="chk-cfg-full-doc" type="checkbox" checked />
+            默认提问时附带整个原理图（全部元件+网络连接）或整个 PCB 全量信息
+          </label>
+          <label class="checkbox-inline">
+            <input id="chk-full-json" type="checkbox" checked />
+            选区附带完整 JSON
+          </label>
+          <label class="checkbox-inline">
+            <input id="chk-official-mcp" type="checkbox" />
+            同时挂载官方 lceda-pro MCP
+          </label>
+        </div>
+      </div>
+      <div class="drawer-foot">
+        <button id="btn-reconnect" class="btn secondary" type="button">重连 Bridge</button>
+        <button id="btn-stop-agent" class="btn secondary" type="button">停止 Agent</button>
+        <button id="btn-save-start" class="btn" type="button">保存并启动</button>
+      </div>
+    </div>
+
+    <!-- Full-Screen Overlay: Logs Drawer -->
+    <div id="logsDrawer" class="drawer-overlay" role="dialog" aria-label="运行日志">
+      <div class="drawer-head">
+        <div class="drawer-title"><span id="iconLogTitle"></span><span>运行日志</span></div>
+        <div style="display:flex;align-items:center;gap:4px;">
+          <button id="btnClearLogs" class="btn secondary sm" type="button">清空</button>
+          <button id="btnCloseLogs" class="icon-btn" type="button" title="关闭日志" aria-label="关闭日志"></button>
+        </div>
+      </div>
+      <div id="logsList" class="logs-list"></div>
+    </div>
+
+    <!-- Tab / Group Context Menu -->
+    <div id="tabContextMenu" class="context-menu"></div>
+
+    <!-- Floating Hover Tooltips -->
+    <div id="turnTooltip" class="turn-tooltip"></div>
+    <div id="ctxHoverTooltip" class="ctx-hover-tooltip"></div>
+
+    <!-- Quick Modal (Rename / Create Group) -->
+    <div id="quickModal" class="modal-backdrop">
+      <div class="modal-card">
+        <div id="quickModalTitle" class="modal-title">重命名</div>
+        <input id="quickModalInput" type="text" />
+        <div id="quickModalSwatches" class="swatch-row" style="display:none;"></div>
+        <div class="modal-actions">
+          <button id="quickModalCancel" class="btn secondary sm" type="button">取消</button>
+          <button id="quickModalOk" class="btn sm" type="button">确定</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Toast Banner -->
+    <div id="toastBanner" class="toast-banner"></div>
+  </div>
+
+  <script>/*__PANEL_BUNDLE__*/</script>
+</body>
+</html>

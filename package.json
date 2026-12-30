@@ -1,0 +1,23 @@
+{
+  "name": "jlc-acp-extensions",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Agent Client Protocol (ACP) extension and local bridge for EasyEDA Pro (嘉立创EDA 专业版)",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "npm run build -w packages/protocol && npm run build -w packages/bridge && npm run build -w packages/extension",
+    "build:protocol": "npm run build -w packages/protocol",
+    "build:bridge": "npm run build -w packages/bridge",
+    "build:extension": "npm run build -w packages/extension",
+    "pack": "npm run pack -w packages/extension",
+    "start:bridge": "npm run start -w packages/bridge",
+    "test": "node scripts/e2e-test.mjs",
+    "test:live": "node scripts/live-closed-loop-test.mjs",
+    "typecheck": "npm run typecheck -w packages/protocol && npm run typecheck -w packages/bridge && npm run typecheck -w packages/extension"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

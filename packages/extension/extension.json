@@ -1,0 +1,154 @@
+{
+  "name": "jlc-acp-agent",
+  "uuid": "8d4c2a1b9e7f43a6b1d0c8e9f2a3b4c5",
+  "displayName": "ACP Agent Bridge",
+  "description": "将外部 ACP CLI Agent（如 Antigravity CLI / Codex / Claude Code / Gemini CLI）请入嘉立创EDA 专业版，默认附带原理图全量元件+连接网络或 PCB 全量信息，配合鼠标精确选区上下文与 MCP 回写画布。",
+  "version": "0.3.1",
+  "publisher": "jlc-acp-extensions",
+  "engines": {
+    "eda": "^2.2.0"
+  },
+  "license": "MIT",
+  "categories": "Other",
+  "keywords": [
+    "ACP",
+    "AI",
+    "Agent",
+    "Codex",
+    "CLI",
+    "Selection Context",
+    "MCP"
+  ],
+  "images": {
+    "logo": "./images/logo.png"
+  },
+  "homepage": "https://github.com/jlc-acp-extensions",
+  "bugs": "https://github.com/jlc-acp-extensions",
+  "activationEvents": {
+    "onStartupFinished": true
+  },
+  "entry": "./dist/index",
+  "dependentExtensions": {},
+  "headerMenus": {
+    "home": [
+      {
+        "id": "jlc-acp-home-menu",
+        "title": "ACP Agent",
+        "menuItems": [
+          {
+            "id": "jlc-acp-open-panel",
+            "title": "打开 ACP 面板 (Alt+A)",
+            "registerFn": "openPanel"
+          },
+          {
+            "id": "jlc-acp-reconnect",
+            "title": "连接/重连 Bridge",
+            "registerFn": "reconnectBridge"
+          }
+        ]
+      }
+    ],
+    "sch": [
+      {
+        "id": "jlc-acp-sch-menu",
+        "title": "ACP Agent",
+        "menuItems": [
+          {
+            "id": "jlc-acp-sch-open-panel",
+            "title": "打开 ACP 面板 (Alt+A)",
+            "registerFn": "openPanel"
+          },
+          {
+            "id": "jlc-acp-sch-dock-right",
+            "title": "窗口贴右停靠",
+            "registerFn": "dockPanelRight"
+          },
+          {
+            "id": "jlc-acp-sch-push-selection",
+            "title": "推送当前选区",
+            "registerFn": "pushSelectionNow"
+          },
+          {
+            "id": "jlc-acp-sch-clear-hl",
+            "title": "清除画布高亮标记",
+            "registerFn": "clearHighlights"
+          },
+          {
+            "id": "jlc-acp-sch-reconnect",
+            "title": "连接/重连 Bridge",
+            "registerFn": "reconnectBridge"
+          }
+        ]
+      }
+    ],
+    "pcb": [
+      {
+        "id": "jlc-acp-pcb-menu",
+        "title": "ACP Agent",
+        "menuItems": [
+          {
+            "id": "jlc-acp-pcb-open-panel",
+            "title": "打开 ACP 面板 (Alt+A)",
+            "registerFn": "openPanel"
+          },
+          {
+            "id": "jlc-acp-pcb-dock-right",
+            "title": "窗口贴右停靠",
+            "registerFn": "dockPanelRight"
+          },
+          {
+            "id": "jlc-acp-pcb-push-selection",
+            "title": "推送当前选区",
+            "registerFn": "pushSelectionNow"
+          },
+          {
+            "id": "jlc-acp-pcb-clear-hl",
+            "title": "清除画布高亮标记",
+            "registerFn": "clearHighlights"
+          },
+          {
+            "id": "jlc-acp-pcb-reconnect",
+            "title": "连接/重连 Bridge",
+            "registerFn": "reconnectBridge"
+          }
+        ]
+      }
+    ],
+    "symbol": [
+      {
+        "id": "jlc-acp-sym-menu",
+        "title": "ACP Agent",
+        "menuItems": [
+          {
+            "id": "jlc-acp-sym-open-panel",
+            "title": "打开 ACP 面板 (Alt+A)",
+            "registerFn": "openPanel"
+          },
+          {
+            "id": "jlc-acp-sym-push-selection",
+            "title": "推送当前选区",
+            "registerFn": "pushSelectionNow"
+          }
+        ]
+      }
+    ],
+    "footprint": [
+      {
+        "id": "jlc-acp-fp-menu",
+        "title": "ACP Agent",
+        "menuItems": [
+          {
+            "id": "jlc-acp-fp-open-panel",
+            "title": "打开 ACP 面板 (Alt+A)",
+            "registerFn": "openPanel"
+          },
+          {
+            "id": "jlc-acp-fp-push-selection",
+            "title": "推送当前选区",
+            "registerFn": "pushSelectionNow"
+          }
+        ]
+      }
+    ]
+  }
+}
