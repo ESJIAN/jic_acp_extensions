@@ -1,3 +1,4 @@
+import { documentKey } from '@jlc-acp/protocol';
 import type {
   EdaDocumentInfo,
   EdaDocumentType,
@@ -73,24 +74,10 @@ function resolveDocumentNameFromProject(projInfo: any, docUuid?: string): string
 }
 
 export async function getActiveDocumentInfo(eda: any): Promise<EdaDocumentInfo> {
-  let docInfo: any = undefined;
-  try {
-    if (eda?.dmt_SelectControl?.getCurrentDocumentInfo) {
-      docInfo = await eda.dmt_SelectControl.getCurrentDocumentInfo();
-    }
-  } catch {
-    // ignore
-  }
-
-  let projInfo: any = undefined;
-  try {
-    if (eda?.dmt_Project?.getCurrentProjectInfo) {
-      projInfo = await eda.dmt_Project.getCurrentProjectInfo();
-    }
-  } catch {
-    // ignore
-  }
-
+  const [docInfo, projInfo] = await Promise.all([
+    Promise.resolve().then(() => eda?.dmt_SelectControl?.getCurrentDocumentInfo?.()).catch(() => undefined),
+    Promise.resolve().then(() => eda?.dmt_Project?.getCurrentProjectInfo?.()).catch(() => undefined),
+  ]);
   const rawType = docInfo?.documentType ?? docInfo?.docType ?? docInfo?.type;
   const documentType = classifyDocumentType(rawType);
   const uuid = docInfo?.uuid ? String(docInfo.uuid) : undefined;
@@ -259,15 +246,13 @@ export async function collectSelectionContext(eda: any): Promise<EdaSelectionCon
   const isPcbLike = document.documentType === 'pcb' || document.documentType === 'footprint';
 
   try {
-    if (isSchLike && eda?.sch_SelectControl?.getAllSelectedPrimitives) {
-      rawList = (await eda.sch_SelectControl.getAllSelectedPrimitives()) ?? [];
-      const pos = await eda.sch_SelectControl.getCurrentMousePosition?.().catch(() => undefined);
-      if (pos && typeof pos.x === 'number' && typeof pos.y === 'number') {
-        mousePosition = { x: roundNum(pos.x)!, y: roundNum(pos.y)! };
-      }
-    } else if (isPcbLike && eda?.pcb_SelectControl?.getAllSelectedPrimitives) {
-      rawList = (await eda.pcb_SelectControl.getAllSelectedPrimitives()) ?? [];
-      const pos = await eda.pcb_SelectControl.getCurrentMousePosition?.().catch(() => undefined);
+    if (isSchLike || isPcbLike) {
+      const control = isSchLike ? eda?.sch_SelectControl : eda?.pcb_SelectControl;
+      const [selected, pos] = await Promise.all([
+        control?.getAllSelectedPrimitives?.(),
+        Promise.resolve().then(() => control?.getCurrentMousePosition?.()).catch(() => undefined),
+      ]);
+      rawList = selected ?? [];
       if (pos && typeof pos.x === 'number' && typeof pos.y === 'number') {
         mousePosition = { x: roundNum(pos.x)!, y: roundNum(pos.y)! };
       }
@@ -312,5 +297,5 @@ export function selectionSignature(ctx: EdaSelectionContext): string {
         `${p.primitiveType}:${p.primitiveId}:${p.designator ?? ''}:${p.value ?? ''}:${p.net ?? ''}:${p.x ?? p.startX ?? ''},${p.y ?? p.startY ?? ''}`
     )
     .join('|');
-  return `${ctx.document.documentType}:${ctx.document.uuid ?? ''}:${ctx.selectedCount}:${ids}`;
+  return `${ctx.document.documentType}:${documentKey(ctx.document)}:${ctx.selectedCount}:${ids}`;
 }

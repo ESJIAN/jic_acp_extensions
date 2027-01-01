@@ -1,6 +1,6 @@
 {
   "name": "jlc-acp-extensions",
-  "version": "0.1.0",
+  "version": "0.3.10",
   "private": true,
   "description": "Agent Client Protocol (ACP) extension and local bridge for EasyEDA Pro (嘉立创EDA 专业版)",
   "workspaces": [

@@ -1,6 +1,17 @@
 import type { EdaRpcRequest, EdaRpcResponse } from '@jlc-acp/protocol';
 import { collectSelectionContext, getActiveDocumentInfo } from './selection';
 import { collectFullDocumentContext } from './full-context';
+import { executeDocContext, type DocContextParams } from './doc-context';
+import {
+  executePcbAlignCheck,
+  executePcbCapabilities,
+  executePcbLabelFit,
+  executePcbRouteBatch,
+  type AlignCheckParams,
+  type CapabilitiesParams,
+  type LabelFitParams,
+  type RouteBatchParams,
+} from './pcb-tools';
 
 export interface PrimitiveMutationSpec {
   primitiveId: string;
@@ -279,6 +290,61 @@ export async function executeEdaRpc(
         ok: true,
         result: serialized,
       };
+    }
+
+    if (req.method === 'eda_pcb_align_check') {
+      const outcome = await executePcbAlignCheck(
+        eda,
+        (req.params ?? {}) as unknown as AlignCheckParams
+      );
+      if (!outcome.ok) {
+        return { type: 'eda:rpc_response', id: req.id, ok: false, error: outcome.error };
+      }
+      if (outcome.mutated) onAfterMutate?.();
+      return { type: 'eda:rpc_response', id: req.id, ok: true, result: outcome.result };
+    }
+
+    if (req.method === 'eda_pcb_route_batch') {
+      const outcome = await executePcbRouteBatch(
+        eda,
+        (req.params ?? {}) as unknown as RouteBatchParams
+      );
+      if (!outcome.ok) {
+        return { type: 'eda:rpc_response', id: req.id, ok: false, error: outcome.error };
+      }
+      if (outcome.mutated) onAfterMutate?.();
+      return { type: 'eda:rpc_response', id: req.id, ok: true, result: outcome.result };
+    }
+
+    if (req.method === 'eda_pcb_label_fit') {
+      const outcome = await executePcbLabelFit(
+        eda,
+        (req.params ?? {}) as unknown as LabelFitParams
+      );
+      if (!outcome.ok) {
+        return { type: 'eda:rpc_response', id: req.id, ok: false, error: outcome.error };
+      }
+      if (outcome.mutated) onAfterMutate?.();
+      return { type: 'eda:rpc_response', id: req.id, ok: true, result: outcome.result };
+    }
+
+    if (req.method === 'eda_doc_context') {
+      const outcome = await executeDocContext(
+        eda,
+        (req.params ?? {}) as unknown as DocContextParams
+      );
+      if (!outcome.ok) {
+        return { type: 'eda:rpc_response', id: req.id, ok: false, error: outcome.error };
+      }
+      return { type: 'eda:rpc_response', id: req.id, ok: true, result: outcome.result };
+    }
+
+    if (req.method === 'eda_pcb_capabilities') {
+      const outcome = await executePcbCapabilities(
+        eda,
+        (req.params ?? {}) as unknown as CapabilitiesParams
+      );
+      return { type: 'eda:rpc_response', id: req.id, ok: true, result: outcome.result };
     }
 
     if (req.method === 'eda_execute_js') {

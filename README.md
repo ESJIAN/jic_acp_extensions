@@ -1,80 +1,151 @@
-# EasyEDA Pro (嘉立创EDA 专业版) ACP Agent Extension `v0.3.1`
+# 嘉立创 EDA 专业版 · ACP Agent Bridge
 
-将外部 **ACP（Agent Client Protocol）CLI Agent**（原生支持 **Antigravity CLI `agy acp`**、**Codex CLI**、**Claude Code**、**Gemini CLI**）请入嘉立创EDA 专业版：
-- **默认自动携带全局图纸上下文**（原理图界面携带**全部元件信息 + 引脚网络连接表**；PCB 界面携带**全部器件布局 + 引脚网络连接 + 走线/线宽/过孔/覆铜全量信息**），可随时在面板内开关；
-- **配合鼠标精确选区上下文**，让你只框选单个电阻/电容/IC 提问时，Agent 也能结合完整电路拓扑精准解读该元件在电路中的具体作用；
-- 支持 **GFM Markdown + 安全轻量 HTML 渲染**、**模型在线切换**，并内置 **8 个 MCP 读写与高亮工具**。
+**v0.3.10** · [快速开始](#快速开始) · [工作台](#工作台) · [架构与工具](#架构与工具) · [版本演进](#版本演进)
 
-## 核心特性（v0.3.0 实机闭环验证）
+在嘉立创 EDA 专业版（EasyEDA Pro / JLCEDA Pro）右侧面板中，直接向本机的 AI Coding Agent 提问。扩展读取当前选区和图纸，Node.js Bridge 通过 [Agent Client Protocol (ACP)](https://agentclientprotocol.com/) 与外部 CLI 对话。支持 MCP 的 Agent 还能查询图纸、定位图元、预览 PCB 调整，并在授权后执行操作。
 
-1. **内置插件设置：默认提问附带整个原理图 / PCB 全量信息（`attachFullDocument: true`）**
-   - **原理图界面**：自动提取当前工程/图页的全部元件（位号、型号、参数值、封装、立创商城 `C` 编号、坐标）以及完整 **引脚到网络（Pin-to-Net）连接表** 与未连接引脚列表。
-   - **PCB 界面**：自动提取板框物理尺寸（mm/mil）、全部器件正反面布局坐标、完整引脚网络连接表、各网络走线段数/线宽/层分布/长度、过孔坐标与覆铜区域信息。
-   - 面板顶部选区栏与【配置】抽屉均提供 **`全局图纸`** 开关（默认开启，自动持久化到 `~/.jlc-acp/config.json`）。
-2. **原生支持 Google Antigravity CLI (`agy acp`) + 在线模型切换**
-   - 自动检测本机 `agy`，支持在面板【配置 → 当前模型】下拉框切换模型。
+例如，框选一颗电阻，输入「结合两端网络解释这颗电阻的作用，列出相连的引脚，不要修改图纸」。需要复核时，点击选区标签回到画布定位。
 
-1. **三通道零权限选区实时同步（`sys_WebSocket` + `IFrame` + `lceda-pro CLI` 自动直连）**
-   - 第三方 `.eext` 插件默认未开启“允许外部交互”且 IFrame 沙箱未注入 `window.eda` 时，本地 Bridge 会自动通过官方 `lceda-pro` CLI 以 ~25ms 低延迟异步同步焦点窗口的鼠标选区并处理所有 MCP 回调——**无需手动折腾权限开关即可实时看到选中元件、焊盘与走线**。
-2. **完整 GFM Markdown + 安全轻量 HTML 对话渲染**
-   - 内置 `marked` + `DOMPurify` 净化渲染：支持标题、加粗/斜体、列表、任务清单、引用、GFM 表格、折叠思考块（`<details><summary>`）、`<kbd>`、`<mark>`、`<br>` 等轻量 HTML 标签，以及带语言标识和**一键复制按钮**的代码块，同时严格拦截 `<script>` / `onerror` 等 XSS 注入。
-3. **无遮罩浮动 ACP 会话面板（`grayscaleMask: false`）+ `Alt+A` 快捷键**
-   - 面板悬浮在画布上方不锁死背景，可一边在原理图/PCB 上框选元件、焊盘、走线，一边与外部 CLI Agent 对话。
-   - 点击面板顶部的**选区标签（Chip）**即可在画布上反向定位、缩放并画红圈高亮该图元。
-3. **精准对齐嘉立创EDA 专业版 V4.1+ 运行时接口**
-   - 完整适配 `EDMT_EditorDocumentType`（原理图、PCB、符号、封装）、自动反解 `={Manufacturer Part}` 等模板变量，提取位号（`U1`）、芯片型号（`GX4057`）、立创商城编号（`C5259237`）、封装、网络、层与精确坐标。
-4. **Windows 系统代理自动继承 + 本地直连豁免**
-   - Bridge 拉起外部 CLI（如 `codex-acp` / `claude-agent-acp` / `gemini`）时自动读取 Windows 系统代理配置并注入 `HTTP_PROXY` / `HTTPS_PROXY`，同时自动设置 `NO_PROXY=127.0.0.1,localhost` 确保本地 MCP 回调零延迟直连。
-5. **内置 `@agentclientprotocol/codex-acp` 与 8 个画布 MCP 工具**
-   - 开箱即用检测本机 `codex` CLI 并默认配置 `Codex ACP (已就绪)`（亦可一键切换 `Claude ACP`、`Gemini ACP` 或内置 `Mock 自检 Agent`）。
-   - 自动向 ACP 会话注入 `easyeda-pro` MCP Server（亦可勾选同时挂载嘉立创官方 `lceda-pro --mcp stdio`）：
-     - `eda_get_selection` — 获取当前鼠标选中的精确图元列表与坐标
-     - `eda_get_full_document_context` — 获取当前图纸的全局上下文
-     - `eda_get_active_document` — 获取当前焦点文档名、类型、`tabId`、工程名与鼠标坐标
-     - `eda_select_primitives` — 按 `primitiveId` 反向选中图元并自动缩放视口
-     - `eda_highlight_primitives` — 在画布上生成红色指示标记圈（或清除标记）
-     - `eda_modify_primitives` — 纯沙箱安全修改图元属性/位号/网络/焊盘号/坐标并自动 `done()` 提交
-     - `eda_call_api` — 纯沙箱直接调用任意 `eda.<namespace>.<method>(...args)` 静态接口
-     - `eda_execute_js` — 执行任意异步 `eda.*` 脚本（沙箱受限时自动回退通过本机 `lceda-pro invoke` 执行）
+> **先确认数据范围。** 默认开启「全局图纸」。本地 Bridge 不代表模型在本地运行；图纸、截图和完整链接可能由 CLI 发给外部服务。处理保密工程前，请检查 Agent 的数据策略，按需关闭全局图纸和选区附加，并检查工具权限。关闭自动附加并不会禁止 Agent 主动调用读取工具。
 
-## 快速使用
+## 快速开始
 
-### 1. 构建与打包 `.eext`
+准备 Node.js 20+、npm、嘉立创 EDA 专业版桌面客户端和一个已安装、已登录的 ACP Agent。暂时没有模型账号时，可先用内置 Mock Agent 自检。
 
-```bash
+### 1. 构建扩展
+
+在仓库根目录执行：
+
+```sh
 npm install
 npm run build
 npm run pack
 ```
 
-最新安装包路径：
-`packages/extension/build/jlc-acp-agent_v0.3.1.eext`
+生成的安装包为 `packages/extension/build/jlc-acp-agent_v0.3.10.eext`。它只包含 EDA 扩展，Bridge 需在本机单独运行。
 
-### 2. 启动本地 ACP Bridge
+### 2. 启动 Bridge（二选一）
 
-如果 `agy` 或 `lceda-pro` 不在 PATH 中，可分别设置环境变量 `AGY_BIN` 和 `LCEDA_PRO_BIN` 指向对应的可执行文件。
-默认会向所选 Agent 发送全局图纸上下文。处理保密项目时，请先确认数据共享权限，必要时关闭「全局图纸」。
+**手动启动**：运行下列命令并保持终端打开。默认地址为 `ws://127.0.0.1:49630`，可访问 [健康检查](http://127.0.0.1:49630/health) 查看状态。
 
-```bash
+```sh
 npm run start:bridge
 ```
 
-默认监听 `ws://127.0.0.1:49630`。
+**Windows 静默伴随启动**：构建后运行安装脚本，立即启动无窗口监控，并注册当前用户登录自启。
 
-### 3. 导入（或覆盖更新）到嘉立创EDA 专业版
-
-1. 打开 **嘉立创EDA 专业版**
-2. 菜单：`高级` → `扩展管理器` → `导入`
-3. 选择 `packages/extension/build/jlc-acp-agent_v0.3.1.eext`（若已安装旧版，重新导入覆盖即可）
-4. 在扩展管理器中为 **ACP Agent Bridge** 勾选 **“在顶部菜单显示”**（可选勾选“允许外部交互”）
-5. 点击顶部菜单 `ACP Agent → 打开 ACP 面板 (Alt+A)`，或直接在画布按快捷键 **`Alt+A`** 呼出会话窗口！
-
-### 4. 运行自动化测试与实机闭环测试
-
-```bash
-# 离线协议与端到端回归测试
-npm test
-
-# 实机闭环联调测试（需本机正在运行嘉立创EDA 专业版 V4.1+）
-npm run test:live
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/install-bridge-autostart.ps1
 ```
+
+Companion 每 2 秒检查一次 `lceda-pro.exe`，端口空闲时启动 Bridge，目标约 3 秒内可用，实际时间取决于机器负载。全部 EDA 进程退出 15 秒后，仅停止它自己拉起的 Bridge。排查启动问题可查看 `logs/bridge-companion.log` 与 `logs/bridge.log`。移动仓库或停用前先卸载：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/uninstall-bridge-autostart.ps1
+```
+
+### 3. 导入并验证
+
+1. 在 EDA 客户端打开「高级 → 扩展管理器 → 导入」，选择上面生成的 `.eext`。为 **ACP Agent Bridge** 勾选「在顶部菜单显示」。
+2. 打开原理图或 PCB，按 `Alt+A`，或选择「ACP Agent → 打开 ACP 面板」。
+3. 在顶栏选择 Agent 并连接。用 Mock Agent 发送 `/ask` 可验证流式回复和方案卡片；切换到真实 Agent 后，选中图元，核对摘要再提问。
+
+升级时请重新构建、打包、覆盖导入并重启 Bridge。若面板未连接，先检查健康检查页，再使用「连接/重连 Bridge」。选区不同步时，确认当前焦点文档和宿主交互权限，或检查本机 `lceda-pro` CLI 是否可用。
+
+### Agent 接入方式
+
+| Agent | 命令或适配器 |
+| --- | --- |
+| Antigravity CLI | `agy acp`，可用 `AGY_BIN` 指定程序 |
+| Codex CLI | Bridge 随依赖安装 `@agentclientprotocol/codex-acp` |
+| Claude Code | 优先查找 `claude-code-acp` / `claude-agent-acp`，预设回退为 `npx -y @zed-industries/claude-code-acp` |
+| CodeBuddy ACP | 优先检测 `codebuddy-acp`，也可指定 `CODEBUDDY_ACP_BIN` 或 `CODEBUDDY_BIN` |
+| Gemini CLI | `gemini --experimental-acp` |
+| OpenCode CLI | `opencode acp` |
+| 自定义 ACP CLI | 在配置中填写可执行文件、参数和工作目录，使用支持 ACP stdio 的程序 |
+
+命令应在启动 Bridge 的环境中可见。可用 `LCEDA_PRO_BIN` 指定 EDA 程序。使用其他 Claude 适配器（如环境中另行提供的 `@agentclientprotocol/claude-code-acp`）时，以实际安装的可执行命令为准。首次使用 `npx` 回退可能需要联网下载。模型、模式、图片与工具支持取决于 Agent 声明的能力。
+
+## 工作台
+
+ACP Workbench UI v1.0 提供深色、浅色和跟随系统三种主题。组件通过语义颜色 Token 统一使用嘉立创青蓝强调色。面板从上到下分五区：
+
+1. **顶栏**：探测本机 Agent、切换连接。护盾控制工具权限自动批准（默认关闭），并通过 `session/set_mode` 同步 Agent 支持的执行模式。
+2. **上下文栏**：查看选区摘要和 JSON，切换全局图纸。原理图摘要包括元件、引脚到网络的映射和未连接引脚；PCB 摘要包括布局、网络、层、走线、线宽、过孔和覆铜。
+3. **对话区**：流式渲染 Markdown、表格、代码和思考块。右侧轮次导航可跳转，上翻阅读时自动滚动暂停。图片以网格展示，点击进入 Lightbox。方案卡片（`.choice-card`）可解析 `acp-choices` 代码块、`ask_question` 工具载荷和符合格式的 Markdown 方案列表。
+4. **圆角输入栏**：组合文本、图纸引用、技能、网页和图片。按 `Enter` 发送，`Shift+Enter` 换行。
+5. **会话栏**：用类似 Obsidian 的标签、分组和历史弹窗管理多个话题。
+
+### 组合输入
+
+- 输入 `@` 引用选中元件、焊盘、走线，或附加整张原理图 / PCB 摘要。
+- 输入 `/` 查看当前 Agent 的全局与工作区 `SKILL.md` 技能，以及运行时提供的快捷命令。
+- 粘贴 HTTP(S) 长链接时，输入栏会生成站点简称胶囊，可还原或删除。简称在本地生成，不抓取网页；发送时 `web_context` 保留完整 URL 和查询参数，请先移除敏感参数。
+- 用 `Win+Shift+S` 或 Snipaste 截图后按 `Ctrl+V`，也可拖入或点击选图。每条最多 6 张，按需等比缩放、压缩，支持全屏预览。优先发送 ACP `image` 内容块；不支持时将图片写入 `logs/pasted-images/` 并发送路径。只有能读取该路径的 Agent 才能使用回退图片。
+
+### 回答过程中继续发送
+
+输入框始终可用。右侧开关与设置同步，`Alt+Enter` 仅本次反选模式。
+
+| 操作 | 结果 |
+| --- | --- |
+| 队列模式（默认） | 当前回复结束后，按先进先出顺序自动发送当前标签的待发消息。 |
+| 打断模式 | 发出 `session/cancel`，等取消完成后优先发送新消息，再继续队列。 |
+| 待发条上的闪电、铅笔、删除 | 分别用于插队打断、移回输入框编辑（保留文字、胶囊和图片）、删除单项。 |
+| 点击停止，或无弹层时按 `Esc` | 取消当前轮并暂停队列。普通发送不会恢复队列；点击待发条上的闪电可继续。 |
+
+切换标签时队列留在原标签；关闭标签或重载面板会丢失待发内容。停止不会撤销已完成的画布操作。
+
+## 架构与工具
+
+```mermaid
+flowchart LR
+  UI[右侧 IFrame 面板] <-->|WebSocket| B[本机 Node.js Bridge]
+  B <-->|ACP stdio| A[外部 CLI Agent]
+  A <-->|MCP stdio| M[easyeda-pro MCP Server]
+  M <-->|工具请求与结果| B
+  B <-->|选区同步与 RPC| E[EDA 扩展宿主]
+  E <--> D[原理图 / PCB]
+  B -. CLI 回退 .-> D
+```
+
+| 目录 | 职责 |
+| --- | --- |
+| [packages/protocol](packages/protocol) | WebSocket 消息、EDA 状态同步、上下文和附件的共享类型 |
+| [packages/bridge](packages/bridge) | 管理 ACP 子进程与会话、MCP Server、技能发现、图片与本地文件访问校验 |
+| [packages/extension](packages/extension) | EDA 宿主、选区与整图采集、工具执行；esbuild 将面板脚本和样式内联为单文件 IFrame，打包为无需外部前端运行时的 `.eext` |
+| [scripts](scripts) | Windows Companion、E2E、Chrome Parity 和性能基准；扩展构建与打包脚本位于 [packages/extension/scripts](packages/extension/scripts) |
+
+### 内置 MCP 工具
+
+Bridge 为会话提供 `easyeda-pro` MCP Server，也可配置官方 `lceda-pro --mcp stdio`。内置的 13 个工具按用途分组：
+
+- **读取**：`eda_get_active_document`、`eda_get_selection`、`eda_get_full_document_context`、`eda_doc_context`（按字段读取）。
+- **画布交互**：`eda_select_primitives`、`eda_highlight_primitives`、`eda_modify_primitives`。
+- **PCB**：`eda_pcb_capabilities` 查询能力；`eda_pcb_align_check`、`eda_pcb_route_batch`、`eda_pcb_label_fit` 分别用于对称摆放与间距检查、批量布线、丝印避让。
+- **通用接口**：`eda_call_api`、`eda_execute_js` 可调用宿主 API 或执行脚本，可能直接修改工程，仅向可信 Agent 开放。
+
+三个 PCB 调整工具默认预览；实际写入需明确授权并同时传入 `apply: true` 和 `authorized: true`。此限制不适用于通用接口。布线核验返回 `unknown` 表示无法验证，不代表通过。建议先备份工程，再检查预览与 DRC。参见 [PCB 工具参数示例](.agents/skills/jlc-eda-tools/SKILL.md)。
+
+## 开发与验证
+
+完成构建与打包后，在仓库根目录执行：
+
+```sh
+npm run typecheck
+npm test
+node scripts/parity-test.mjs
+```
+
+`npm test` 使用 Mock Agent 验证协议和端到端交互。Parity 测试检查打包面板和 Chrome 行为，非默认安装位置请设置 `CHROME_PATH`。实机联调可在 EDA 专业版 V4.1+ 中打开测试工程后运行 `npm run test:live`，此测试可能改变选区。
+
+Bridge 通过后台 Worker 探测预设、缓存 Skills、并发读取宿主数据。脱敏的操作与耗时日志在本地 `logs/usage-ops.jsonl` 轮转写入。日志和缓存图片不纳入 Git；分享诊断材料前仍请人工检查。
+
+## 版本演进
+
+| 版本 | 主要变化 |
+| --- | --- |
+| v0.3.1 | 首次公开的 Workbench UI v1.0、ACP 会话、图纸上下文和 MCP 画布工具。 |
+| v0.3.2–v0.3.8 | 扩展 Agent 接入和 PCB 工具，完善上下文引用、技能、方案卡片与富消息；v0.3.6 优化重复探测、采集与渲染，见[延迟测量及局限](LATENCY-0.3.6.md)。 |
+| v0.3.9 | 增加队列、打断、待发编辑和停止时暂停队列。 |
+| v0.3.10 | 支持截图粘贴、拖拽附图、预览、ACP 图片直传和本地路径回退。 |

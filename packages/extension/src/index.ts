@@ -47,10 +47,11 @@ function sendToBridge(msg: ClientToBridgeMessage): void {
   }
 }
 
+let selectionRead: ReturnType<typeof collectSelectionContext> | undefined;
 async function pushSelection(force = false): Promise<void> {
   if (!isConnected) return;
   try {
-    const ctx = await collectSelectionContext(eda);
+    const ctx = await (selectionRead ??= collectSelectionContext(eda).finally(() => { selectionRead = undefined; }));
     const sig = selectionSignature(ctx);
     if (!force && sig === lastSig) return;
     lastSig = sig;
@@ -132,7 +133,7 @@ function connectBridge(silent = true): void {
       },
       () => {
         isConnected = true;
-        sendToBridge({ type: 'hello', role: 'extension', hasEda: true, version: '0.3.1' });
+        sendToBridge({ type: 'hello', role: 'extension', hasEda: true, version: '0.3.10' });
         void pushSelection(true);
         startPolling();
         if (!silent) {

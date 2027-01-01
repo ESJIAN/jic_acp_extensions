@@ -18,6 +18,11 @@ const VALID_TOOL_NAMES = new Set([
   'eda_modify_primitives',
   'eda_call_api',
   'eda_execute_js',
+  'eda_pcb_align_check',
+  'eda_pcb_route_batch',
+  'eda_pcb_label_fit',
+  'eda_pcb_capabilities',
+  'eda_doc_context',
 ]);
 
 const TOOLS = [
@@ -178,6 +183,206 @@ const TOOLS = [
     },
   },
   {
+    name: 'eda_pcb_align_check',
+    description:
+      'High-level PCB tool (pcb.alignCheck): batch symmetric placement by designators, symmetry axis, and minimum spacing (mil), with spacing and collision preview. Preview mode (default apply=false) never writes; apply=true requires explicit authorized=true.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        designators: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'At least 2 PCB component designators to align symmetrically.',
+        },
+        axis: {
+          type: 'string',
+          enum: ['x', 'y'],
+          description: 'Symmetry axis: "x" mirrors across vertical line x=axisValue, "y" across horizontal line y=axisValue.',
+        },
+        axisValue: {
+          type: 'number',
+          description: 'Optional symmetry axis coordinate in mil (defaults to average of target components).',
+        },
+        minGapMil: {
+          type: 'number',
+          description: 'Minimum bounding-box edge gap in mil (default: 0).',
+        },
+        pairs: {
+          type: 'array',
+          items: { type: 'array', items: { type: 'string' }, minItems: 2, maxItems: 2 },
+          description: 'Optional explicit symmetric pairs of designators.',
+        },
+        mode: {
+          type: 'string',
+          enum: ['mirror', 'distribute'],
+          description: 'Placement mode (default: "mirror").',
+        },
+        apply: {
+          type: 'boolean',
+          description: 'If false (default), preview only without writing. If true, requires authorized=true.',
+        },
+        authorized: {
+          type: 'boolean',
+          description: 'Explicit user authorization required to apply writes when apply=true.',
+        },
+      },
+      required: ['designators', 'axis'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'eda_pcb_route_batch',
+    description:
+      'High-level PCB tool (pcb.routeBatch): batch route polyline segments by net, layer, lineWidth, and points, then verify unconnected nets (explicitly returning status="unknown" if verification cannot be proven). Preview mode (default apply=false) never writes; apply=true requires explicit authorized=true.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        routes: {
+          type: 'array',
+          description: 'List of routes to plan/apply.',
+          items: {
+            type: 'object',
+            properties: {
+              net: { type: 'string' },
+              layer: { type: ['number', 'string'] },
+              lineWidth: { type: 'number' },
+              points: {
+                type: 'array',
+                items: {
+                  type: 'object',
+                  properties: {
+                    x: { type: 'number' },
+                    y: { type: 'number' },
+                  },
+                  required: ['x', 'y'],
+                },
+                minItems: 2,
+              },
+            },
+            required: ['net', 'layer', 'lineWidth', 'points'],
+          },
+        },
+        verifyUnconnected: {
+          type: 'boolean',
+          description: 'Whether to run unconnected-net verification after planning/applying (default: true).',
+        },
+        apply: {
+          type: 'boolean',
+          description: 'If false (default), preview only without writing. If true, requires authorized=true.',
+        },
+        authorized: {
+          type: 'boolean',
+          description: 'Explicit user authorization required to apply writes when apply=true.',
+        },
+      },
+      required: ['routes'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'eda_pcb_label_fit',
+    description:
+      'High-level PCB tool (pcb.labelFit): automatically arrange silkscreen designator labels to avoid pads with collision-free preview. Preview mode (default apply=false) never writes; apply=true requires explicit authorized=true.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        designators: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional subset of component designators to arrange (defaults to all matching labels).',
+        },
+        clearanceMil: {
+          type: 'number',
+          description: 'Minimum clearance from pads in mil (default: 8).',
+        },
+        preferredSides: {
+          type: 'array',
+          items: { type: 'string', enum: ['top', 'bottom', 'left', 'right'] },
+          description: 'Preferred side search order (default: ["top","bottom","right","left"]).',
+        },
+        stepMil: {
+          type: 'number',
+          description: 'Radial search step in mil (default: 15).',
+        },
+        maxAttempts: {
+          type: 'number',
+          description: 'Maximum candidate positions per label (default: 24).',
+        },
+        apply: {
+          type: 'boolean',
+          description: 'If false (default), preview only without writing. If true, requires authorized=true.',
+        },
+        authorized: {
+          type: 'boolean',
+          description: 'Explicit user authorization required to apply writes when apply=true.',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'eda_pcb_capabilities',
+    description:
+      'High-level PCB tool (pcb.capabilities): strictly read-only inspection of available EasyEDA Pro PCB API namespaces/methods, verification capabilities, and observed copper pour parameters.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        includeMethods: {
+          type: 'boolean',
+          description: 'Include callable method names for each probed namespace (default: true).',
+        },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'eda_doc_context',
+    description:
+      'High-level read-only tool (doc.context): extract only the requested fields from the active EasyEDA Pro document context. Strictly validates field names and omits all unrelated fields. The full eda_get_full_document_context tool remains unchanged.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        fields: {
+          type: 'array',
+          minItems: 1,
+          items: {
+            type: 'string',
+            enum: [
+              'timestamp',
+              'document',
+              'componentCount',
+              'netCount',
+              'components',
+              'nets',
+              'unconnectedPins',
+              'schematic',
+              'schematic.wireCount',
+              'pcb',
+              'pcb.boardBoundsMil',
+              'pcb.layersUsed',
+              'pcb.trackCount',
+              'pcb.viaCount',
+              'pcb.pourCount',
+              'pcb.padCount',
+              'pcb.tracks',
+              'pcb.tracksTruncated',
+              'pcb.vias',
+              'pcb.pours',
+            ],
+          },
+          description: 'Non-empty list of allowed document context fields to return.',
+        },
+        prioritizeNets: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional list of net names to prioritize when requesting pcb or pcb.tracks.',
+        },
+      },
+      required: ['fields'],
+      additionalProperties: false,
+    },
+  },
+  {
     name: 'eda_execute_js',
     description:
       'Execute async JavaScript inside the live EasyEDA Pro extension context with access to the global `eda` object (JLCEDA Pro v4.1+ API). Use `return ...;` to return JSON-serializable results. Note: When mutating a primitive via `prim.setState_*()`, call `await prim.done()` to commit changes to the canvas, or use `eda.sch_PrimitiveComponent.modify(...)` / `eda.pcb_PrimitiveComponent.modify(...)`.',
@@ -187,7 +392,7 @@ const TOOLS = [
         code: {
           type: 'string',
           description:
-            'Async JavaScript function body with `eda` in scope. Example: `const sel = await eda.pcb_SelectControl.getAllSelectedPrimitives(); return sel.map(p => p.getState_PrimitiveId());`',
+            'Async JavaScript function body with eda in scope. Collection APIs may return null; guard before mapping. Example: const sel = await eda.pcb_SelectControl.getAllSelectedPrimitives(); return (sel ?? []).map(p => p.getState_PrimitiveId());',
         },
       },
       required: ['code'],

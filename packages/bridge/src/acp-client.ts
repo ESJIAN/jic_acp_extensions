@@ -1,20 +1,24 @@
-import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { execFile, spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { promisify } from 'node:util';
 import { EventEmitter } from 'node:events';
 import readline from 'node:readline';
 import type {
   AgentConfig,
+  AgentModeOption,
   AgentModelOption,
+  PermissionOption,
   PermissionRequestPayload,
+  PromptImageAttachment,
   SessionUpdatePayload,
 } from '@jlc-acp/protocol';
 
-function detectWindowsSystemProxy(): string | null {
+async function detectWindowsSystemProxy(): Promise<string | null> {
   if (process.platform !== 'win32') return null;
   try {
-    const out = execFileSync(
+    const { stdout: out } = await promisify(execFile)(
       'reg.exe',
       ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
-      { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }
+      { encoding: 'utf8', windowsHide: true, timeout: 2000 }
     );
     const enableMatch = out.match(/ProxyEnable\s+REG_DWORD\s+0x([0-9a-fA-F]+)/i);
     if (!enableMatch || parseInt(enableMatch[1], 16) === 0) return null;
@@ -42,7 +46,9 @@ function detectWindowsSystemProxy(): string | null {
   }
 }
 
-function buildAgentEnv(customEnv?: Record<string, string>): NodeJS.ProcessEnv {
+let proxyLookup: { expires: number; value: Promise<string | null> } | undefined;
+
+async function buildAgentEnv(customEnv?: Record<string, string>): Promise<NodeJS.ProcessEnv> {
   const merged: NodeJS.ProcessEnv = { ...process.env, ...(customEnv || {}) };
   const hasProxy =
     Boolean(merged.HTTPS_PROXY) ||
@@ -52,7 +58,10 @@ function buildAgentEnv(customEnv?: Record<string, string>): NodeJS.ProcessEnv {
     Boolean(merged.ALL_PROXY);
 
   if (!hasProxy) {
-    const winProxy = detectWindowsSystemProxy();
+    if (!proxyLookup || proxyLookup.expires <= Date.now()) {
+      proxyLookup = { expires: Date.now() + 15000, value: detectWindowsSystemProxy() };
+    }
+    const winProxy = await proxyLookup.value;
     if (winProxy) {
       merged.HTTP_PROXY = winProxy;
       merged.HTTPS_PROXY = winProxy;
@@ -121,6 +130,7 @@ interface PendingPermission {
 export interface AcpClientEvents {
   state: [state: 'idle' | 'starting' | 'ready' | 'busy' | 'error' | 'stopped', error?: string];
   update: [payload: SessionUpdatePayload];
+  modeChanged: [currentModeId: string, availableModes?: AgentModeOption[]];
   permissionRequest: [payload: PermissionRequestPayload];
   stderr: [text: string];
   log: [level: 'info' | 'warn' | 'error', text: string];
@@ -133,11 +143,15 @@ export class AcpClient extends EventEmitter<AcpClientEvents> {
   private pending = new Map<number | string, PendingRpc>();
   private pendingPermissions = new Map<string, PendingPermission>();
   private nextPermId = 1;
+  private cancelTimer?: NodeJS.Timeout;
 
   public agentInfo?: { name?: string; title?: string; version?: string };
+  public promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean };
   public sessionId?: string;
   public currentModelId?: string;
   public availableModels?: AgentModelOption[];
+  public currentModeId?: string;
+  public availableModes?: AgentModeOption[];
   public state: 'idle' | 'starting' | 'ready' | 'busy' | 'error' | 'stopped' = 'idle';
   public lastError?: string;
 
@@ -161,6 +175,8 @@ export class AcpClient extends EventEmitter<AcpClientEvents> {
     this.emit('state', state, error);
   }
 
+  private launchId = 0;
+
   public async start(): Promise<void> {
     if (this.proc) {
       await this.stop();
@@ -176,9 +192,11 @@ export class AcpClient extends EventEmitter<AcpClientEvents> {
     this.emit('log', 'info', `Spawning ACP agent: ${command} ${this.config.args.join(' ')}`);
 
     const isWindows = process.platform === 'win32';
-    const agentEnv = buildAgentEnv(this.config.env);
+    const launch = ++this.launchId;
+    const agentEnv = await buildAgentEnv(this.config.env);
+    if (launch !== this.launchId) throw new Error('ACP launch superseded.');
     if (agentEnv.HTTPS_PROXY && !process.env.HTTPS_PROXY) {
-      this.emit('log', 'info', `Auto-applied system proxy for ACP agent: ${agentEnv.HTTPS_PROXY} (NO_PROXY=${agentEnv.NO_PROXY})`);
+      this.emit('log', 'info', 'Auto-applied system proxy for ACP agent.');
     }
     const child = spawn(command, this.config.args, {
       cwd: this.config.cwd || process.cwd(),
@@ -229,18 +247,22 @@ export class AcpClient extends EventEmitter<AcpClientEvents> {
         clientInfo: {
           name: 'jlc-acp-bridge',
           title: 'EasyEDA Pro ACP Bridge',
-          version: '0.1.0',
+          version: '0.3.10',
         },
       })) as {
         protocolVersion?: number;
+        agentCapabilities?: {
+          promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean };
+        };
         agentInfo?: { name?: string; title?: string; version?: string };
       };
 
       this.agentInfo = initResult?.agentInfo;
+      this.promptCapabilities = initResult?.agentCapabilities?.promptCapabilities;
       this.emit(
         'log',
         'info',
-        `ACP initialized (protocolVersion=${initResult?.protocolVersion ?? 1}, agent=${this.agentInfo?.name ?? 'unknown'})`
+        `ACP initialized (protocolVersion=${initResult?.protocolVersion ?? 1}, agent=${this.agentInfo?.name ?? 'unknown'}, imageCap=${this.promptCapabilities?.image ?? 'unknown'})`
       );
 
       await this.createNewSession();
@@ -269,6 +291,10 @@ export class AcpClient extends EventEmitter<AcpClientEvents> {
         currentModelId?: string;
         availableModels?: AgentModelOption[];
       };
+      modes?: {
+        currentModeId?: string;
+        availableModes?: AgentModeOption[];
+      };
     };
 
     if (!res?.sessionId) {
@@ -280,10 +306,14 @@ export class AcpClient extends EventEmitter<AcpClientEvents> {
     this.availableModels = Array.isArray(res.models?.availableModels)
       ? res.models.availableModels
       : undefined;
+    this.currentModeId = res.modes?.currentModeId;
+    this.availableModes = Array.isArray(res.modes?.availableModes)
+      ? res.modes.availableModes
+      : undefined;
     this.emit(
       'log',
       'info',
-      `Created ACP session: ${this.sessionId} (model=${this.currentModelId ?? 'default'}, mcpServers=${mcpServers.length})`
+      `Created ACP session: ${this.sessionId} (model=${this.currentModelId ?? 'default'}, mode=${this.currentModeId ?? 'default'}, mcpServers=${mcpServers.length})`
     );
     return this.sessionId;
   }
@@ -299,7 +329,23 @@ export class AcpClient extends EventEmitter<AcpClientEvents> {
     this.currentModelId = modelId;
   }
 
-  public async sendPrompt(text: string): Promise<{ stopReason?: string }> {
+  public async setMode(modeId: string): Promise<void> {
+    if (!this.proc || !this.sessionId) {
+      throw new Error('No active ACP session.');
+    }
+    await this.sendRequest('session/set_mode', {
+      sessionId: this.sessionId,
+      modeId,
+    });
+    this.currentModeId = modeId;
+    this.emit('modeChanged', modeId, this.availableModes);
+  }
+
+  public async sendPrompt(
+    text: string,
+    signal?: AbortSignal,
+    images?: PromptImageAttachment[]
+  ): Promise<{ stopReason?: string }> {
     if (!this.proc || !this.sessionId) {
       await this.start();
     }
@@ -307,27 +353,54 @@ export class AcpClient extends EventEmitter<AcpClientEvents> {
       throw new Error('No active ACP session.');
     }
 
+    if (signal?.aborted) return { stopReason: 'cancelled' };
+    const promptBlocks: Array<
+      | { type: 'text'; text: string }
+      | { type: 'image'; data: string; mimeType: string }
+    > = [];
+    if (text || !images?.length) {
+      promptBlocks.push({ type: 'text', text: text || '' });
+    } else {
+      promptBlocks.push({ type: 'text', text: '请查看并分析所附图片。' });
+    }
+    if (images?.length) {
+      for (const img of images) {
+        promptBlocks.push({ type: 'image', data: img.data, mimeType: img.mimeType });
+      }
+    }
     this.setState('busy');
     try {
       const res = (await this.sendRequest('session/prompt', {
         sessionId: this.sessionId,
-        prompt: [{ type: 'text', text }],
+        prompt: promptBlocks,
       })) as { stopReason?: string };
-      if (this.proc) {
-        this.setState('ready');
-      }
-      return res ?? {};
+      return this.cancelTimer ? { stopReason: 'cancelled' } : res ?? {};
     } catch (err) {
-      if (this.proc) {
-        this.setState('ready');
+      if (this.cancelTimer || /cancelled|canceled|aborted|AbortError/i.test(String(err))) {
+        return { stopReason: 'cancelled' };
       }
       throw err;
+    } finally {
+      clearTimeout(this.cancelTimer);
+      this.cancelTimer = undefined;
+      if (this.proc) {
+        this.setState('ready');
+      }
     }
   }
 
-  public cancel(): void {
-    if (!this.proc || !this.sessionId) return;
+  public cancelPrompt(): string[] {
+    if (!this.proc || !this.sessionId || this.cancelTimer) return [];
+    const prompt = [...this.pending].find(([, rpc]) => rpc.method === 'session/prompt');
+    if (!prompt) return [];
+    const [id, rpc] = prompt;
+    this.cancelTimer = setTimeout(() => {
+      if (this.pending.delete(id)) rpc.resolve({ stopReason: 'cancelled' });
+    }, 4000);
     this.sendNotification('session/cancel', { sessionId: this.sessionId });
+    const ids = [...this.pendingPermissions.keys()];
+    for (const key of ids) this.respondPermission(key, { outcome: 'cancelled' });
+    return ids;
   }
 
   public respondPermission(
@@ -346,9 +419,12 @@ export class AcpClient extends EventEmitter<AcpClientEvents> {
   }
 
   public async stop(): Promise<void> {
+    this.launchId++;
     const child = this.proc;
     this.proc = null;
     this.sessionId = undefined;
+    this.currentModeId = undefined;
+    this.availableModes = undefined;
 
     if (this.rl) {
       this.rl.close();
@@ -465,7 +541,21 @@ export class AcpClient extends EventEmitter<AcpClientEvents> {
     // Notification from agent
     if (!('id' in msg) || msg.id === undefined) {
       if (method === 'session/update' && msg.params) {
-        this.emit('update', msg.params as SessionUpdatePayload);
+        const payload = msg.params as SessionUpdatePayload;
+        const update = payload.update;
+        if (update?.sessionUpdate === 'current_mode_update') {
+          const nextMode =
+            typeof update.currentModeId === 'string'
+              ? update.currentModeId
+              : typeof update.modeId === 'string'
+                ? update.modeId
+                : undefined;
+          if (nextMode) {
+            this.currentModeId = nextMode;
+            this.emit('modeChanged', nextMode, this.availableModes);
+          }
+        }
+        this.emit('update', payload);
       }
       return;
     }
@@ -475,19 +565,53 @@ export class AcpClient extends EventEmitter<AcpClientEvents> {
     const params = (msg.params ?? {}) as Record<string, unknown>;
 
     if (method === 'session/request_permission') {
+      if (this.cancelTimer) {
+        this.sendRaw({ jsonrpc: '2.0', id: rpcId, result: { outcome: { outcome: 'cancelled' } } });
+        return;
+      }
       const requestId = `perm_${this.nextPermId++}`;
       const sessionId = String(params.sessionId ?? this.sessionId ?? '');
+      const toolCall = params.toolCall as PermissionRequestPayload['toolCall'];
+      const options: PermissionOption[] = Array.isArray(params.options)
+        ? (params.options as PermissionOption[])
+        : [
+            { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
+            { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
+          ];
+
+      if (this.config.autoApprovePermissions === true) {
+        const chosen =
+          options.find((o) => o.kind === 'allow_always') ||
+          options.find((o) => o.kind === 'allow_once') ||
+          options.find((o) => String(o.kind || '').startsWith('allow')) ||
+          options[0];
+        if (chosen) {
+          this.sendRaw({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { outcome: { outcome: 'selected', optionId: chosen.optionId } },
+          });
+          this.emit(
+            'log',
+            'info',
+            `[auto-approve] 已自动放行权限请求: ${toolCall?.title || 'tool'} (${chosen.name || chosen.optionId})`
+          );
+        } else {
+          this.sendRaw({
+            jsonrpc: '2.0',
+            id: rpcId,
+            result: { outcome: { outcome: 'cancelled' } },
+          });
+        }
+        return;
+      }
+
       this.pendingPermissions.set(requestId, { rpcId, sessionId });
       this.emit('permissionRequest', {
         requestId,
         sessionId,
-        toolCall: params.toolCall as PermissionRequestPayload['toolCall'],
-        options: Array.isArray(params.options)
-          ? (params.options as PermissionRequestPayload['options'])
-          : [
-              { optionId: 'allow_once', name: 'Allow once', kind: 'allow_once' },
-              { optionId: 'reject_once', name: 'Reject', kind: 'reject_once' },
-            ],
+        toolCall,
+        options,
       });
       return;
     }

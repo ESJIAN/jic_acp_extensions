@@ -13,15 +13,14 @@
       <div class="topbar-row">
         <div class="preset-select-wrap">
           <span id="dot-agent" class="dot" title="Agent 状态"></span>
-          <button id="presetSelect" type="button" aria-expanded="false" aria-controls="presetPopover" title="选择并启动 Agent">
-            <span id="presetLabel">等待 Bridge</span><span id="presetArrow"></span>
-          </button>
-          <div id="presetPopover" class="popover left">
-            <div class="popover-title">选择并启动 Agent</div>
-            <div id="presetList"></div>
-            <button id="presetSettings" class="popover-item" type="button">自定义命令 / Bridge 设置</button>
+          <div class="agent-combobox">
+            <button id="agentSelectBtn" type="button" role="combobox" aria-haspopup="listbox" aria-expanded="false" aria-controls="agentDropdownMenu" title="选择并启动 Agent">
+              <span id="agentSelectLabel">Antigravity CLI (agy acp)</span>
+              <span id="agentSelectArrow" class="agent-select-arrow"></span>
+            </button>
+            <div id="agentDropdownMenu" class="agent-dropdown-menu" role="listbox" aria-label="选择 ACP Agent"></div>
           </div>
-          <button id="btn-top-connect" class="btn secondary sm" type="button" title="连接或启动当前预设">连接</button>
+          <button id="btn-top-connect" class="btn sm" type="button" title="连接或启动所选 Agent">请入 CLI</button>
         </div>
         <div class="topbar-actions">
           <button id="btn-dock-right" class="icon-btn" type="button" title="切换停靠位置（贴最右边缘 / 避开右侧属性栏）" aria-label="切换停靠位置"></button>
@@ -36,7 +35,7 @@
           <span class="badge"><span id="dot-eda" class="dot"></span><span id="txt-eda">EDA</span></span>
           <span class="badge"><span id="txt-agent">connecting</span></span>
         </div>
-        <span class="badge version">v0.3.1</span>
+        <span class="badge version">v0.3.10</span>
       </div>
     </header>
 
@@ -104,16 +103,26 @@
         </button>
       </div>
 
-      <div id="permPopover" class="popover left">
-        <div class="popover-title">权限与工具执行</div>
-        <div class="popover-item" style="cursor:default;flex-direction:column;align-items:flex-start;gap:2px;">
-          <span>当前模式：按 ACP 权限卡片确认</span>
-          <span class="popover-item-sub">Agent 调用写操作工具时会在消息流中弹出授权卡片（允许一次 / 始终允许 / 拒绝）。</span>
-        </div>
-        <div class="popover-sep"></div>
-        <button id="pop-open-settings" class="popover-item" type="button">
-          <span class="popover-item-left">打开 MCP 与 Agent 设置…</span>
+      <div id="permPopover" class="popover left perm-popover" role="menu" aria-label="权限审批与运行模式">
+        <div class="popover-title">权限审批策略</div>
+        <button id="btnPermManualAsk" class="popover-item" type="button">
+          <div class="pop-item-col">
+            <div class="pop-item-row pop-item-title"><span id="iconPermManual"></span><span>每次操作手动确认（安全默认）</span></div>
+            <span class="popover-item-sub">修改/执行工具前在聊天区弹出审批卡片</span>
+          </div>
+          <span id="chkMarkManual" class="pop-item-check"></span>
         </button>
+        <button id="btnPermAutoBypass" class="popover-item" type="button">
+          <div class="pop-item-col">
+            <div class="pop-item-row pop-warn-label"><span id="iconPermBypass"></span><span>自动放行全部权限（Bypass）</span></div>
+            <span class="pop-warn-sub">自动批准 Agent 发起的工具与执行权限请求</span>
+          </div>
+          <span id="chkMarkBypass" class="pop-item-check"></span>
+        </button>
+        <div class="popover-sep"></div>
+        <div class="popover-title">Agent 运行模式（ACP Modes）</div>
+        <div id="permModesList" class="perm-modes-list"></div>
+        <div id="permModesEmpty" class="perm-modes-empty">当前 Agent 未提供可切换运行模式</div>
       </div>
 
       <div id="modelPopover" class="popover right">
@@ -134,15 +143,22 @@
         </button>
       </div>
 
+      <div id="mentionPopover" class="popover left suggestions"></div>
+      <div id="slashPopover" class="popover left suggestions"></div>
+      <div id="promptQueueBar" class="prompt-queue" aria-live="polite"></div>
       <div class="composer-box">
-        <textarea id="inp-prompt" placeholder="选中任意元件后直接问“这个元件在电路里起什么作用？”（Enter 发送，Shift+Enter 换行）…"></textarea>
+        <div id="composerContext" class="composer-context-bar"></div>
+        <div id="composerImages" class="composer-image-strip" aria-label="已附加图片"></div>
+        <textarea id="inp-prompt" placeholder="选中任意元件后直接问“这个元件在电路里起什么作用？”（Enter 发送，Shift+Enter 换行，Ctrl+V 粘贴截图）…"></textarea>
         <div class="composer-toolbar">
           <div class="toolbar-group">
             <button id="btnPlusMenu" class="tool-icon-btn" type="button" title="上下文与快捷提示" aria-label="上下文与快捷提示">
               <span id="iconPlusWrap"></span>
               <span id="attachDot" class="attach-dot"></span>
             </button>
-            <button id="btnPermMenu" class="tool-icon-btn" type="button" title="权限说明与设置" aria-label="权限说明"></button>
+            <button id="btnAttachImage" class="tool-icon-btn" type="button" title="附加图片（也支持 Ctrl+V 粘贴截图或拖放）" aria-label="附加图片"></button>
+            <input id="inpImageFile" type="file" accept="image/*" multiple hidden />
+            <button id="btnPermMenu" class="tool-icon-btn" type="button" title="权限：每次操作手动确认 · 点击调整" aria-label="权限审批与运行模式" aria-expanded="false"></button>
           </div>
           <div class="toolbar-group">
             <button id="btnModelMenu" class="model-pill" type="button" title="切换当前模型" style="display:none;">
@@ -155,7 +171,8 @@
                 <circle id="ctxRingFg" class="ring-fg" cx="10" cy="10" r="8.5" stroke-dasharray="53.41" stroke-dashoffset="53.41"></circle>
               </svg>
             </div>
-            <button id="btn-cancel" class="send-circle-btn stop" type="button" title="停止当前生成" aria-label="停止" style="display:none;"></button>
+            <button id="busySendModeBtn" class="busy-mode" type="button"></button>
+            <button id="btn-cancel" class="send-circle-btn stop" type="button" title="停止当前生成 (Esc) · 暂停待发队列" aria-label="停止" style="display:none;"></button>
             <button id="btn-send" class="send-circle-btn" type="button" title="发送 (Enter)" aria-label="发送"></button>
           </div>
         </div>
@@ -217,6 +234,13 @@
           <select id="sel-model"></select>
         </div>
         <div class="form-row">
+          <label for="busySendMode">运行中发送消息模式</label>
+          <select id="busySendMode">
+            <option value="queue">队列模式（等待当前回答完成后依次发送）</option>
+            <option value="interrupt">打断模式（立即中断当前回答并发送新消息）</option>
+          </select>
+        </div>
+        <div class="form-row">
           <label for="sel-dock">默认位置</label>
           <select id="sel-dock">
             <option value="right" selected>靠右停靠 · 贴最右边缘（默认推荐）</option>
@@ -245,6 +269,10 @@
           <label class="checkbox-inline">
             <input id="chk-official-mcp" type="checkbox" />
             同时挂载官方 lceda-pro MCP
+          </label>
+          <label class="checkbox-inline chk-auto-approve">
+            <input id="chk-auto-approve" type="checkbox" />
+            自动放行 Agent 权限请求
           </label>
         </div>
       </div>
@@ -275,6 +303,16 @@
     <div id="ctxHoverTooltip" class="ctx-hover-tooltip"></div>
 
     <!-- Quick Modal (Rename / Create Group) -->
+    <dialog id="imgLightbox" aria-label="图片预览">
+      <div class="img-actions">
+        <button id="imgPrev" title="上一张"></button><span id="imgCounter"></span>
+        <button id="imgNext" title="下一张"></button><button id="imgZoom" title="切换缩放"></button>
+        <button id="imgOpen">外部打开</button><button id="imgReveal">在文件夹中显示</button>
+        <button id="imgClose" title="关闭"></button>
+      </div>
+      <div id="imgStage"><img id="imgPreview" alt="预览"></div>
+      <div id="imgCaption"></div>
+    </dialog>
     <div id="quickModal" class="modal-backdrop">
       <div class="modal-card">
         <div id="quickModalTitle" class="modal-title">重命名</div>

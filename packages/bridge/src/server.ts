@@ -1,4 +1,6 @@
 import http from 'node:http';
+import { discoverSkills, family } from './skills.js';
+import { loadImage, openLocal } from './local-files.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -6,10 +8,12 @@ import { execFile, execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { Worker } from 'node:worker_threads';
 import { WebSocketServer, type WebSocket } from 'ws';
 import {
   DEFAULT_BRIDGE_HOST,
   DEFAULT_BRIDGE_PORT,
+  documentKey,
   formatFullDocumentContextText,
   formatSelectionContextText,
   type AgentConfig,
@@ -22,8 +26,10 @@ import {
   type EdaRpcMethod,
   type EdaRpcResponse,
   type EdaSelectionContext,
+  type PromptImageAttachment,
 } from '@jlc-acp/protocol';
 import { AcpClient, type AcpMcpServerConfig } from './acp-client.js';
+import { TELEMETRY_VERSION, TelemetryTracker, flushTelemetry } from './telemetry.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -33,6 +39,47 @@ const require = createRequire(import.meta.url);
 
 const CONFIG_DIR = path.join(os.homedir(), '.jlc-acp');
 const CONFIG_PATH = path.join(CONFIG_DIR, 'config.json');
+const MAX_PROMPT_IMAGES = 6;
+const MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const PASTED_IMAGES_DIR = path.resolve(__dirname, '../../..', 'logs', 'pasted-images');
+
+function normalizePromptImages(raw?: PromptImageAttachment[]): PromptImageAttachment[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const valid: PromptImageAttachment[] = [];
+  for (const item of raw.slice(0, MAX_PROMPT_IMAGES)) {
+    if (!item || typeof item.mimeType !== 'string' || typeof item.data !== 'string') continue;
+    const mimeType = item.mimeType.trim().toLowerCase();
+    if (!mimeType.startsWith('image/')) continue;
+    const cleaned = item.data.replace(/^data:image\/[a-z0-9.+-]+;base64,/i, '').replace(/\s+/g, '');
+    if (!cleaned || !/^[a-z0-9+/]+={0,2}$/i.test(cleaned)) continue;
+    const approxBytes = Math.floor((cleaned.length * 3) / 4);
+    if (approxBytes <= 0 || approxBytes > MAX_IMAGE_BYTES) continue;
+    valid.push({
+      name: typeof item.name === 'string' && item.name.trim() ? item.name.trim().slice(0, 120) : undefined,
+      mimeType,
+      data: cleaned,
+    });
+  }
+  return valid;
+}
+
+function saveImagesForFallback(images: PromptImageAttachment[]): string[] {
+  fs.mkdirSync(PASTED_IMAGES_DIR, { recursive: true });
+  const paths: string[] = [];
+  for (let i = 0; i < images.length; i++) {
+    const img = images[i];
+    const ext = img.mimeType === 'image/jpeg' ? '.jpg'
+      : img.mimeType === 'image/webp' ? '.webp'
+      : img.mimeType === 'image/gif' ? '.gif'
+      : '.png';
+    const base = (img.name || `image-${i + 1}`).replace(/[^a-zA-Z0-9._-]+/g, '_').replace(/\.[^.]+$/, '') || `image-${i + 1}`;
+    const filename = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}-${base}${ext}`;
+    const filePath = path.join(PASTED_IMAGES_DIR, filename);
+    fs.writeFileSync(filePath, Buffer.from(img.data, 'base64'));
+    paths.push(filePath);
+  }
+  return paths;
+}
 
 export interface BridgeServerOptions {
   host?: string;
@@ -46,6 +93,7 @@ interface TrackedSocket {
   ws: WebSocket;
   role: 'extension' | 'panel' | 'unknown';
   hasEda: boolean;
+  localAccess: boolean;
 }
 
 interface PendingEdaRpc {
@@ -54,19 +102,52 @@ interface PendingEdaRpc {
   timer: NodeJS.Timeout;
 }
 
+// Shared only during one synchronous discovery pass. Listing each PATH directory
+// once avoids thousands of negative file probes on long Windows search paths.
+const directoryIndex = new Map<string, Map<string, string> | null>();
+
 function resolveExecutablePath(cmd: string): string | null {
   try {
     if (path.isAbsolute(cmd)) return fs.existsSync(cmd) ? cmd : null;
-    const checker = process.platform === 'win32' ? 'where.exe' : 'which';
-    const out = execFileSync(checker, [cmd], {
+    if (process.platform === 'win32') {
+      // Match where.exe's directory order and preference for executable shims,
+      // without starting a process for every missing agent.
+      const extensions = path.extname(cmd) ? [''] : (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';');
+      const dirs = path.dirname(cmd) !== '.' ? [''] :
+        [...new Set(['', ...(process.env.PATH || '').split(';').map(d => d.replace(/^"|"$/g, ''))])];
+      let fallback: string | null = null;
+      for (const dir of dirs) {
+        const base = path.resolve(dir, cmd);
+        const folder = path.dirname(base);
+        if (!directoryIndex.has(folder)) {
+          try {
+            directoryIndex.set(folder, new Map(fs.readdirSync(folder).map(name => [name.toLowerCase(), name])));
+          } catch {
+            directoryIndex.set(folder, null);
+          }
+        }
+        const names = directoryIndex.get(folder);
+        for (const ext of extensions) {
+          const name = names?.get((path.basename(base) + ext).toLowerCase());
+          if (names && !name) continue;
+          const file = name ? path.join(folder, name) : base + ext;
+          if (!fs.existsSync(file) || !fs.statSync(file, { throwIfNoEntry: false })?.isFile()) continue;
+          if (/\.(exe|cmd|bat)$/i.test(file)) return file;
+          fallback ??= file;
+        }
+      }
+      return fallback;
+    }
+    const out = execFileSync('which', [cmd], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    const first = out
+    const lines = out
       .split(/\r?\n/)
       .map((s) => s.trim())
-      .find(Boolean);
-    return first || null;
+      .filter(Boolean);
+    if (lines.length === 0) return null;
+    return lines[0];
   } catch {
     return null;
   }
@@ -74,6 +155,15 @@ function resolveExecutablePath(cmd: string): string | null {
 
 function commandExists(cmd: string): boolean {
   return Boolean(resolveExecutablePath(cmd));
+}
+
+function resolveFirstExecutable(candidates: Array<string | undefined>): string | null {
+  for (const c of candidates) {
+    if (!c) continue;
+    const resolved = resolveExecutablePath(c);
+    if (resolved) return resolved;
+  }
+  return null;
 }
 
 function resolveLocalCodexAcpEntry(): string | null {
@@ -95,92 +185,135 @@ function resolveLocalCodexAcpEntry(): string | null {
 }
 
 function detectAgyExe(): string | null {
-  const candidates = [
+  return resolveFirstExecutable([
     process.env.AGY_BIN,
     'agy',
     'antigravity',
+    'D:\\Tools\\antigravity\\cli\\agy.exe',
     path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Antigravity', 'bin', 'agy.exe'),
     path.join(process.env.LOCALAPPDATA || '', 'Programs', 'Antigravity', 'cli', 'agy.exe'),
-  ].filter((x): x is string => Boolean(x));
+  ]);
+}
 
-  for (const c of candidates) {
-    const resolved = resolveExecutablePath(c);
-    if (resolved) return resolved;
-  }
+function detectCodeBuddyExe(): { bin: string; isAcpBin: boolean } | null {
+  const acpBin = resolveFirstExecutable([
+    process.env.CODEBUDDY_ACP_BIN,
+    'codebuddy-acp',
+    path.join(process.env.APPDATA || '', 'npm', 'codebuddy-acp.cmd'),
+  ]);
+  if (acpBin) return { bin: acpBin, isAcpBin: true };
+  const cliBin = resolveFirstExecutable([
+    process.env.CODEBUDDY_BIN,
+    'codebuddy',
+    path.join(process.env.APPDATA || '', 'npm', 'codebuddy.cmd'),
+    path.join(process.env.LOCALAPPDATA || '', 'Programs', 'CodeBuddy', 'codebuddy.exe'),
+  ]);
+  if (cliBin) return { bin: cliBin, isAcpBin: false };
   return null;
 }
 
 function detectLcedaProExe(): string | null {
-  const candidates = [
+  const exe = resolveFirstExecutable([
     process.env.LCEDA_PRO_BIN,
     'lceda-pro',
     'easyeda-pro',
     'C:\\Program Files\\lceda-pro\\lceda-pro.exe',
-  ].filter((x): x is string => Boolean(x));
+  ]);
+  directoryIndex.clear();
+  return exe;
+}
 
-  for (const c of candidates) {
-    const resolved = resolveExecutablePath(c);
-    if (resolved) return resolved;
-  }
-  return null;
+let presetCache: { key: string; expires: number; presets: AgentPreset[] } | undefined;
+
+function presetKey() {
+  return JSON.stringify([process.cwd(), process.env.PATH, process.env.PATHEXT,
+    process.env.AGY_BIN, process.env.CODEBUDDY_BIN, process.env.CODEBUDDY_ACP_BIN,
+    process.env.APPDATA, process.env.LOCALAPPDATA]);
 }
 
 export function detectAgentPresets(): AgentPreset[] {
+  const key = presetKey();
+  if (presetCache?.key === key && Date.now() < presetCache.expires) return presetCache.presets;
   const mockPath = path.join(__dirname, 'mock-agent.js');
   const agyBin = detectAgyExe();
+  const codeBuddy = detectCodeBuddyExe();
   const codexAcpScript = resolveLocalCodexAcpEntry();
+  const codexAcpGlobal = resolveExecutablePath('codex-acp');
   const hasCodexCli = commandExists('codex');
-  const hasCodexAcpGlobal = commandExists('codex-acp');
-  const hasClaudeAcp = commandExists('claude-agent-acp');
-  const hasGemini = commandExists('gemini');
+  const codexAvailable = Boolean(hasCodexCli || codexAcpGlobal);
+  const claudeCodeAcp = resolveFirstExecutable(['claude-code-acp', 'claude-agent-acp']);
+  const hasClaudeCli = commandExists('claude');
+  const claudeAvailable = Boolean(claudeCodeAcp || hasClaudeCli);
+  const geminiBin = resolveExecutablePath('gemini');
+  const opencodeBin = resolveExecutablePath('opencode');
 
   const presets: AgentPreset[] = [
     {
       id: 'antigravity',
-      label: agyBin ? 'Antigravity CLI (已就绪)' : 'Antigravity CLI',
+      label: agyBin ? 'Antigravity CLI (agy acp · 本机已检测)' : 'Antigravity CLI (agy acp)',
       command: agyBin || 'agy',
       args: ['acp'],
       available: Boolean(agyBin),
-      description: '连接 Google Antigravity CLI 原生 ACP 服务 (agy acp，支持 Gemini Neon / Carbon / Hydrogen)',
+      description: '连接 Google Antigravity CLI 原生 ACP 服务 (agy acp)',
     },
-  ];
-
-  if (codexAcpScript) {
-    presets.push({
-      id: 'codex',
-      label: hasCodexCli ? 'Codex ACP (已就绪)' : 'Codex ACP',
-      command: process.execPath,
-      args: [codexAcpScript],
-      available: hasCodexCli,
-      description: '使用内置 @agentclientprotocol/codex-acp 适配器连接本机 Codex CLI',
-    });
-  } else {
-    presets.push({
-      id: 'codex',
-      label: hasCodexAcpGlobal ? 'Codex ACP (已就绪)' : 'Codex ACP',
-      command: hasCodexAcpGlobal ? 'codex-acp' : 'npx',
-      args: hasCodexAcpGlobal ? [] : ['-y', '@agentclientprotocol/codex-acp'],
-      available: hasCodexCli,
-      description: '连接 OpenAI Codex CLI',
-    });
-  }
-
-  presets.push(
+    {
+      id: 'codebuddy',
+      label: codeBuddy ? 'CodeBuddy ACP (本机已检测)' : 'CodeBuddy ACP',
+      command: codeBuddy ? codeBuddy.bin : 'codebuddy',
+      args: codeBuddy?.isAcpBin ? [] : ['--acp'],
+      available: Boolean(codeBuddy),
+      description: '连接 CodeBuddy ACP 服务',
+    },
+    codexAcpScript
+      ? {
+          id: 'codex',
+          label: codexAvailable
+            ? 'Codex CLI (via @zed-industries/codex-acp · 本机已检测)'
+            : 'Codex CLI (via @zed-industries/codex-acp)',
+          command: process.execPath,
+          args: [codexAcpScript],
+          available: codexAvailable,
+          description: '使用内置 @agentclientprotocol/codex-acp 适配器连接本机 Codex CLI',
+        }
+      : {
+          id: 'codex',
+          label: codexAvailable
+            ? 'Codex CLI (via @zed-industries/codex-acp · 本机已检测)'
+            : 'Codex CLI (via @zed-industries/codex-acp)',
+          command: codexAcpGlobal || 'npx',
+          args: codexAcpGlobal ? [] : ['-y', '@zed-industries/codex-acp'],
+          available: codexAvailable,
+          description: '连接 OpenAI Codex CLI (via @zed-industries/codex-acp)',
+        },
     {
       id: 'claude',
-      label: hasClaudeAcp ? 'Claude ACP (已就绪)' : 'Claude ACP',
-      command: hasClaudeAcp ? 'claude-agent-acp' : 'npx',
-      args: hasClaudeAcp ? [] : ['-y', '@agentclientprotocol/claude-agent-acp'],
-      available: hasClaudeAcp || commandExists('claude'),
-      description: '连接 Anthropic Claude Code ACP',
+      label: claudeAvailable
+        ? 'Claude Code (via @zed-industries/claude-code-acp · 本机已检测)'
+        : 'Claude Code (via @zed-industries/claude-code-acp)',
+      command: claudeCodeAcp || 'npx',
+      args: claudeCodeAcp ? [] : ['-y', '@zed-industries/claude-code-acp'],
+      available: claudeAvailable,
+      description: '连接 Anthropic Claude Code (via @zed-industries/claude-code-acp)',
     },
     {
       id: 'gemini',
-      label: hasGemini ? 'Gemini ACP (已就绪)' : 'Gemini ACP',
-      command: 'gemini',
+      label: geminiBin
+        ? 'Gemini CLI (--experimental-acp · 本机已检测)'
+        : 'Gemini CLI (--experimental-acp)',
+      command: geminiBin || 'gemini',
       args: ['--experimental-acp'],
-      available: hasGemini,
+      available: Boolean(geminiBin),
       description: '连接 Google Gemini CLI (--experimental-acp)',
+    },
+    {
+      id: 'opencode',
+      label: opencodeBin
+        ? 'OpenCode CLI (opencode acp · 本机已检测)'
+        : 'OpenCode CLI (opencode acp)',
+      command: opencodeBin || 'opencode',
+      args: ['acp'],
+      available: Boolean(opencodeBin),
+      description: '连接 OpenCode CLI (opencode acp)',
     },
     {
       id: 'mock',
@@ -189,9 +322,11 @@ export function detectAgentPresets(): AgentPreset[] {
       args: [mockPath],
       available: true,
       description: '内置闭环自检 Agent（支持 /perm、/highlight、/clear）',
-    }
-  );
+    },
+  ];
 
+  directoryIndex.clear();
+  presetCache = { key, expires: Date.now() + 60000, presets };
   return presets;
 }
 
@@ -204,6 +339,7 @@ export function getBuiltInMockAgentConfig(): AgentConfig {
     attachSelection: true,
     attachFullDocument: true,
     includeFullJson: true,
+    autoApprovePermissions: false,
     enableOfficialLcedaMcp: false,
     defaultDockMode: 'right',
   };
@@ -262,7 +398,8 @@ export class JlcAcpBridgeServer {
   private readonly port: number;
   private readonly persistConfig: boolean;
   private readonly enableCliTransport: boolean;
-  private readonly presets: AgentPreset[];
+  private presets: AgentPreset[];
+  private refreshingPresets = false;
   private readonly lcedaProBin: string | null;
   private readonly pollScriptPath: string;
   private readonly rpcScriptPath: string;
@@ -273,17 +410,22 @@ export class JlcAcpBridgeServer {
   private latestContext: EdaSelectionContext | null = null;
   private latestFullContext: EdaFullDocumentContext | null = null;
   private latestFullSummary?: EdaFullDocumentSummary;
-  private lastFullDocUuid = '';
+  private fullDocKey = '';
+  private docGeneration = 0;
   private fullContextInFlight: Promise<EdaFullDocumentContext | null> | null = null;
 
   private pendingRpc = new Map<string, PendingEdaRpc>();
   private nextRpcId = 1;
   private nextPromptId = 1;
+  private activePrompt?: AbortController;
+  private sessionHintSent = new Set<string>();
   private config: AgentConfig;
   private acp: AcpClient;
+  private readonly telemetry = new TelemetryTracker();
 
   private cliPollTimer: NodeJS.Timeout | null = null;
-  private cliPollInFlight = false;
+  private cliPollInFlight?: Promise<EdaSelectionContext | null>;
+  private forceCliBroadcast = false;
   private cachedGuiSessionId: string | null = null;
   private cliSessionAlive = false;
   private lastCliSig = '';
@@ -325,6 +467,7 @@ export class JlcAcpBridgeServer {
     if (this.config.attachFullDocument === undefined) {
       this.config.attachFullDocument = true;
     }
+    this.config.autoApprovePermissions = Boolean(this.config.autoApprovePermissions);
     if (!this.config.defaultDockMode) {
       this.config.defaultDockMode = 'right';
     }
@@ -334,7 +477,7 @@ export class JlcAcpBridgeServer {
 
     this.httpServer = http.createServer((req, res) => this.handleHttp(req, res));
     this.wss = new WebSocketServer({ server: this.httpServer });
-    this.wss.on('connection', (ws) => this.handleWsConnection(ws));
+    this.wss.on('connection', (ws, request) => this.handleWsConnection(ws, request.headers.origin));
   }
 
   public get addressPort(): number {
@@ -353,11 +496,13 @@ export class JlcAcpBridgeServer {
     });
 
     if (this.enableCliTransport && this.lcedaProBin && fs.existsSync(this.pollScriptPath)) {
-      void this.pollCliSelection(true);
+      // Give the direct extension a chance to connect before spawning the CLI.
+      let initialProbe = true;
       this.cliPollTimer = setInterval(() => {
-        if (this.clients.size > 0 && !this.findEdaCapableSocket()) {
+        if ((initialProbe || this.clients.size > 0) && !this.findEdaCapableSocket()) {
           void this.pollCliSelection(false);
         }
+        initialProbe = false;
       }, 650);
     }
   }
@@ -379,6 +524,7 @@ export class JlcAcpBridgeServer {
     this.clients.clear();
     await new Promise<void>((resolve) => this.wss.close(() => resolve()));
     await new Promise<void>((resolve) => this.httpServer.close(() => resolve()));
+    await flushTelemetry();
   }
 
   private async resolveActiveGuiSessionId(forceRefresh = false): Promise<string | null> {
@@ -408,13 +554,16 @@ export class JlcAcpBridgeServer {
     }
   }
 
-  private maybeRefreshFullDocOnDocChange(docUuid?: string, force = false): void {
-    const key = docUuid || '';
-    if (!force && key && key === this.lastFullDocUuid && this.latestFullSummary) {
-      return;
+  private maybeRefreshFullDocOnDocChange(): void {
+    const key = documentKey(this.latestContext?.document);
+    if (key !== this.fullDocKey) {
+      this.fullDocKey = key;
+      this.docGeneration++;
+      this.latestFullContext = null;
+      this.latestFullSummary = undefined;
+      this.fullContextInFlight = null;
     }
-    this.lastFullDocUuid = key;
-    void this.fetchFullDocumentContext(undefined, true);
+    if (!this.latestFullSummary) void this.fetchFullDocumentContext(undefined, true);
   }
 
   public async fetchFullDocumentContext(
@@ -425,6 +574,7 @@ export class JlcAcpBridgeServer {
       return this.fullContextInFlight;
     }
 
+    const generation = this.docGeneration;
     this.fullContextInFlight = (async () => {
       try {
         const res = (await this.invokeEdaRpc(
@@ -433,10 +583,10 @@ export class JlcAcpBridgeServer {
           15000
         )) as EdaFullDocumentContext;
 
+        if (generation !== this.docGeneration) return null;
         if (res && typeof res.componentCount === 'number') {
           this.latestFullContext = res;
           this.latestFullSummary = toFullDocSummary(res);
-          this.lastFullDocUuid = res.document?.uuid || '';
           if (broadcastSummary) {
             this.broadcast({
               type: 'full_context:summary',
@@ -448,9 +598,9 @@ export class JlcAcpBridgeServer {
         }
         return null;
       } catch {
-        return this.latestFullContext;
+        return generation === this.docGeneration ? this.latestFullContext : null;
       } finally {
-        this.fullContextInFlight = null;
+        if (generation === this.docGeneration) this.fullContextInFlight = null;
       }
     })();
 
@@ -458,15 +608,21 @@ export class JlcAcpBridgeServer {
   }
 
   private async pollCliSelection(forceBroadcast = false): Promise<EdaSelectionContext | null> {
+    this.forceCliBroadcast ||= forceBroadcast;
+    return this.cliPollInFlight ??= this.readCliSelection().finally(() => {
+      this.cliPollInFlight = undefined;
+      this.forceCliBroadcast = false;
+    });
+  }
+
+  private async readCliSelection(): Promise<EdaSelectionContext | null> {
     if (!this.enableCliTransport || !this.lcedaProBin || !fs.existsSync(this.pollScriptPath)) {
       return null;
     }
     if (this.findEdaCapableSocket()) return this.latestContext;
-    if (this.cliPollInFlight && !forceBroadcast) return this.latestContext;
-
-    this.cliPollInFlight = true;
     try {
       let sid = await this.resolveActiveGuiSessionId(false);
+      if (this.findEdaCapableSocket()) return this.latestContext;
       if (!sid) {
         if (this.cliSessionAlive) {
           this.cliSessionAlive = false;
@@ -509,6 +665,7 @@ export class JlcAcpBridgeServer {
       }
 
       const parsed = parseLcedaJson<{ ctx: EdaSelectionContext; sig: string }>(stdout);
+      if (this.findEdaCapableSocket()) return this.latestContext;
       if (!parsed.ok || !parsed.value?.ctx) return null;
 
       const wasAlive = this.cliSessionAlive;
@@ -516,12 +673,13 @@ export class JlcAcpBridgeServer {
 
       const { ctx, sig } = parsed.value;
       const changed = sig !== this.lastCliSig;
+      const forceBroadcast = this.forceCliBroadcast;
       this.lastCliSig = sig;
       this.latestContext = ctx;
 
       if (changed || forceBroadcast) {
         this.broadcast({ type: 'context:updated', context: ctx });
-        this.maybeRefreshFullDocOnDocChange(ctx.document?.uuid, false);
+        this.maybeRefreshFullDocOnDocChange();
       }
       if (!wasAlive || changed || forceBroadcast) {
         this.broadcastStatus();
@@ -529,8 +687,6 @@ export class JlcAcpBridgeServer {
       return ctx;
     } catch {
       return null;
-    } finally {
-      this.cliPollInFlight = false;
     }
   }
 
@@ -597,7 +753,9 @@ export class JlcAcpBridgeServer {
     if (
       method !== 'eda_get_selection' &&
       method !== 'eda_get_active_document' &&
-      method !== 'eda_get_full_document_context'
+      method !== 'eda_get_full_document_context' &&
+      method !== 'eda_pcb_capabilities' &&
+      method !== 'eda_doc_context'
     ) {
       void this.pollCliSelection(true);
     }
@@ -671,11 +829,26 @@ export class JlcAcpBridgeServer {
     return servers;
   }
 
+  private commands?: Extract<BridgeToClientMessage, { type: 'session:event' }>;
+
   private wireAcpEvents(): void {
-    this.acp.on('state', () => this.broadcastStatus());
+    this.acp.on('state', state => {
+      if (state === 'starting' || state === 'stopped') this.commands = undefined;
+      this.broadcastStatus();
+    });
     this.acp.on('update', (payload) => {
-      if (payload?.update?.sessionUpdate === 'available_commands_update') return;
+      if (payload?.update?.sessionUpdate === 'available_commands_update') {
+        this.commands = { type: 'session:event', payload };
+      }
+      this.telemetry.handleAcpUpdate(
+        payload?.sessionId || this.acp.sessionId,
+        payload?.update as Record<string, unknown> | undefined
+      );
       this.broadcast({ type: 'session:event', payload });
+    });
+    this.acp.on('modeChanged', (currentModeId, availableModes) => {
+      this.broadcast({ type: 'session:mode_changed', currentModeId, availableModes });
+      this.broadcastStatus();
     });
     this.acp.on('permissionRequest', (payload) => {
       this.broadcast({ type: 'session:permission_request', payload });
@@ -702,7 +875,7 @@ export class JlcAcpBridgeServer {
     const edaClient = this.findEdaCapableSocket();
     const useCli = !edaClient && this.enableCliTransport && this.cliSessionAlive;
     return {
-      bridgeVersion: '0.3.0',
+      bridgeVersion: TELEMETRY_VERSION,
       port: this.addressPort,
       edaConnected: Boolean(edaClient) || useCli,
       edaTransport: edaClient
@@ -718,12 +891,15 @@ export class JlcAcpBridgeServer {
       attachSelection: this.config.attachSelection,
       attachFullDocument: this.config.attachFullDocument,
       includeFullJson: this.config.includeFullJson,
+      autoApprovePermissions: Boolean(this.config.autoApprovePermissions),
       enableOfficialLcedaMcp: this.config.enableOfficialLcedaMcp,
       defaultDockMode: this.config.defaultDockMode ?? 'right',
       agentInfo: this.acp.agentInfo,
       sessionId: this.acp.sessionId,
       currentModelId: this.acp.currentModelId,
       availableModels: this.acp.availableModels,
+      currentModeId: this.acp.currentModeId,
+      availableModes: this.acp.availableModes,
       mcpEnabled: true,
       officialLcedaMcpAvailable: Boolean(this.lcedaProBin),
       selectionCount: this.latestContext?.selectedCount ?? 0,
@@ -756,25 +932,57 @@ export class JlcAcpBridgeServer {
     params?: Record<string, unknown>,
     timeoutMs = 15000
   ): Promise<unknown> {
+    const rpcStartMs = Date.now();
+    const recordOk = () => {
+      this.telemetry.recordEdaRpc({
+        method,
+        params,
+        status: 'completed',
+        durationMs: Date.now() - rpcStartMs,
+        sessionId: this.acp.sessionId,
+      });
+    };
+    const recordFail = (err: unknown) => {
+      this.telemetry.recordEdaRpc({
+        method,
+        params,
+        status: 'failed',
+        durationMs: Date.now() - rpcStartMs,
+        error: err instanceof Error ? err.message : String(err),
+        sessionId: this.acp.sessionId,
+      });
+    };
+
     const edaClient = this.findEdaCapableSocket();
     if (!edaClient) {
       if (this.enableCliTransport && this.lcedaProBin) {
-        return this.invokeRpcViaCli(method, params);
+        try {
+          const result = await this.invokeRpcViaCli(method, params);
+          recordOk();
+          return result;
+        } catch (err) {
+          recordFail(err);
+          throw err;
+        }
       }
       if (method === 'eda_get_selection' && this.latestContext) {
+        recordOk();
         return this.latestContext;
       }
       if (method === 'eda_get_full_document_context' && this.latestFullContext) {
+        recordOk();
         return this.latestFullContext;
       }
-      throw new Error(
+      const err = new Error(
         '嘉立创EDA 专业版未连接到 Bridge（请确认已打开嘉立创EDA 专业版或在扩展管理器中开启外部交互权限）。'
       );
+      recordFail(err);
+      throw err;
     }
 
     const id = `rpc_${this.nextRpcId++}`;
     try {
-      return await new Promise((resolve, reject) => {
+      const result = await new Promise((resolve, reject) => {
         const timer = setTimeout(() => {
           this.pendingRpc.delete(id);
           reject(new Error(`EDA RPC timeout (${method}) after ${timeoutMs}ms`));
@@ -783,6 +991,8 @@ export class JlcAcpBridgeServer {
         this.pendingRpc.set(id, { resolve, reject, timer });
         this.sendTo(edaClient.ws, { type: 'eda:rpc_request', id, method, params });
       });
+      recordOk();
+      return result;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (
@@ -790,14 +1000,26 @@ export class JlcAcpBridgeServer {
         this.lcedaProBin &&
         msg.includes('Function is not a constructor')
       ) {
-        return this.invokeRpcViaCli('eda_execute_js', params);
+        try {
+          const result = await this.invokeRpcViaCli('eda_execute_js', params);
+          recordOk();
+          return result;
+        } catch (cliErr) {
+          recordFail(cliErr);
+          throw cliErr;
+        }
       }
+      recordFail(err);
       throw err;
     }
   }
 
-  private handleWsConnection(ws: WebSocket): void {
-    const tracked: TrackedSocket = { ws, role: 'unknown', hasEda: false };
+  private handleWsConnection(ws: WebSocket, origin?: string): void {
+    // Native clients omit Origin; sandboxed/file-based extension frames can send "null".
+    const localAccess = !origin || origin === 'null' || origin === 'file://' ||
+      /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(origin) ||
+      /^https:\/\/(?:[\w-]+\.)*(?:lceda\.cn|easyeda\.com)$/i.test(origin);
+    const tracked: TrackedSocket = { ws, role: 'unknown', hasEda: false, localAccess };
     this.clients.add(tracked);
 
     this.sendTo(ws, { type: 'bridge:status', status: this.getStatus() });
@@ -824,12 +1046,73 @@ export class JlcAcpBridgeServer {
     });
   }
 
+  private scanId = 0;
+
+  // Startup resolves the default agent before listening. Later panel connections
+  // use the last snapshot immediately; PATH probing must not block active turns.
+  private refreshPresetsIfStale(): void {
+    if (this.refreshingPresets) return;
+    const key = presetKey();
+    if (presetCache?.key === key && Date.now() < presetCache.expires) {
+      this.presets = presetCache.presets;
+      return;
+    }
+    this.refreshingPresets = true;
+    try {
+      const worker = new Worker(new URL('./preset-worker.js', import.meta.url));
+      worker.once('message', (presets: AgentPreset[]) => {
+        if (key !== presetKey()) return;
+        presetCache = { key, expires: Date.now() + 60000, presets };
+        this.presets = presets;
+        this.broadcastStatus();
+      });
+      worker.once('error', () => { /* Keep the previous snapshot. */ });
+      worker.once('exit', () => { this.refreshingPresets = false; });
+      worker.unref();
+    } catch { this.refreshingPresets = false; }
+  }
+
+  private async refreshSkills(force = false): Promise<void> {
+    const id = ++this.scanId;
+    const config = this.config;
+    const skills = await discoverSkills(config, undefined, force);
+    if (id !== this.scanId) return;
+    for (const client of this.clients) {
+      if (client.role === 'panel' && client.localAccess) this.sendTo(client.ws, { type: 'agent:skills', agent: family(config), skills });
+    }
+  }
+
   private async handleClientMessage(
     client: TrackedSocket,
     msg: ClientToBridgeMessage
   ): Promise<void> {
     switch (msg.type) {
+      case 'skills:refresh':
+        if (client.localAccess && client.role === 'panel') void this.refreshSkills(true);
+        return;
+      case 'file:load_local_image': {
+        if (client.role !== 'panel' || !client.localAccess) return;
+        const response = { type: 'file:local_image_loaded' as const, requestId: msg.requestId, path: msg.path };
+        try {
+          this.sendTo(client.ws, { ...response, ok: true, ...await loadImage(msg.path) });
+        } catch (error) {
+          this.sendTo(client.ws, { ...response, ok: false, error: String(error) });
+        }
+        return;
+      }
+      case 'file:open_local':
+        if (client.role !== 'panel' || !client.localAccess) return;
+        try { await openLocal(msg.path, msg.revealInExplorer); }
+        catch (error) { this.sendTo(client.ws, { type: 'agent:log', level: 'error', text: String(error) }); }
+        return;
       case 'hello': {
+        if (msg.role === 'panel') {
+          if (client.localAccess) {
+            this.refreshPresetsIfStale();
+            void this.refreshSkills();
+          }
+          if (this.commands) this.sendTo(client.ws, this.commands);
+        }
         client.role = msg.role;
         client.hasEda = msg.role === 'extension' ? true : Boolean(msg.hasEda);
         this.broadcastStatus();
@@ -841,7 +1124,7 @@ export class JlcAcpBridgeServer {
       case 'context:update': {
         this.latestContext = msg.context;
         this.broadcast({ type: 'context:updated', context: msg.context });
-        this.maybeRefreshFullDocOnDocChange(msg.context?.document?.uuid, false);
+        this.maybeRefreshFullDocOnDocChange();
         this.broadcastStatus();
         return;
       }
@@ -901,6 +1184,7 @@ export class JlcAcpBridgeServer {
       }
       case 'agent:configure': {
         this.config = { ...this.config, ...msg.config };
+        void this.refreshSkills();
         if (this.persistConfig) saveConfig(this.config);
         this.acp.updateConfig(this.config);
         if (msg.restart) {
@@ -918,6 +1202,13 @@ export class JlcAcpBridgeServer {
         }
         return;
       }
+      case 'config:update': {
+        this.config = { ...this.config, ...msg.config };
+        if (this.persistConfig) saveConfig(this.config);
+        this.acp.updateConfig(this.config);
+        this.broadcastStatus();
+        return;
+      }
       case 'agent:set_model': {
         try {
           await this.acp.setModel(msg.modelId);
@@ -927,6 +1218,18 @@ export class JlcAcpBridgeServer {
             type: 'agent:log',
             level: 'error',
             text: `切换模型失败: ${err instanceof Error ? err.message : String(err)}`,
+          });
+        }
+        return;
+      }
+      case 'agent:set_mode': {
+        try {
+          await this.acp.setMode(msg.modeId);
+        } catch (err) {
+          this.broadcast({
+            type: 'agent:log',
+            level: 'error',
+            text: `切换运行模式失败: ${err instanceof Error ? err.message : String(err)}`,
           });
         }
         return;
@@ -944,12 +1247,15 @@ export class JlcAcpBridgeServer {
         return;
       }
       case 'agent:stop': {
+        this.sessionHintSent.clear();
         await this.acp.stop();
         return;
       }
       case 'agent:new_session': {
+        this.commands = undefined;
         try {
-          await this.acp.createNewSession();
+          const sid = await this.acp.createNewSession();
+          this.sessionHintSent.delete(sid);
           this.broadcastStatus();
         } catch (err) {
           this.broadcast({
@@ -960,8 +1266,12 @@ export class JlcAcpBridgeServer {
         }
         return;
       }
+      case 'prompt:cancel':
       case 'chat:cancel': {
-        this.acp.cancel();
+        this.activePrompt?.abort();
+        for (const requestId of this.acp.cancelPrompt()) {
+          this.broadcast({ type: 'session:permission_resolved', requestId });
+        }
         return;
       }
       case 'chat:permission_response': {
@@ -971,77 +1281,141 @@ export class JlcAcpBridgeServer {
       }
       case 'chat:prompt': {
         const promptId = `prompt_${this.nextPromptId++}`;
-        const shouldAttachSelection = msg.attachSelection ?? this.config.attachSelection;
-        const shouldAttachFullDoc =
-          msg.attachFullDocument ?? this.config.attachFullDocument ?? true;
-
-        // 1. Fetch freshest selection right before sending prompt
-        if (shouldAttachSelection && !msg.selectionOverride) {
-          if (this.findEdaCapableSocket()) {
-            try {
-              const fresh = (await this.invokeEdaRpc(
-                'eda_get_selection',
-                {},
-                2500
-              )) as EdaSelectionContext;
-              if (fresh && typeof fresh.selectedCount === 'number') {
-                this.latestContext = fresh;
-                this.broadcast({ type: 'context:updated', context: fresh });
-              }
-            } catch {
-              // fallback to cached
-            }
-          } else if (this.enableCliTransport && this.lcedaProBin) {
-            await this.pollCliSelection(true);
-          }
+        if (this.activePrompt) {
+          this.sendTo(client.ws, { type: 'session:prompt_finished', promptId, error: 'Agent is busy' });
+          return;
         }
-
-        const selCtx = msg.selectionOverride || this.latestContext;
-
-        // 2. Fetch freshest full schematic (all components + pin connections) or full PCB context!
-        let fullDocCtx: EdaFullDocumentContext | null = msg.fullDocumentOverride ?? null;
-        if (shouldAttachFullDoc && !fullDocCtx) {
-          const prioNets = (selCtx?.primitives || [])
-            .map((p) => p.net)
-            .filter((n): n is string => Boolean(n));
-          fullDocCtx = await this.fetchFullDocumentContext(prioNets, true);
-        }
-
-        const attachedCount = shouldAttachSelection && selCtx ? selCtx.selectedCount : 0;
-        const attachedFullDoc = Boolean(shouldAttachFullDoc && fullDocCtx);
-
-        const contextBlocks: string[] = [];
-        if (shouldAttachSelection && selCtx) {
-          contextBlocks.push(formatSelectionContextText(selCtx, this.config.includeFullJson));
-        }
-        if (attachedFullDoc && fullDocCtx) {
-          contextBlocks.push(formatFullDocumentContextText(fullDocCtx));
-        }
-        contextBlocks.push(msg.text);
-
-        const fullPrompt = contextBlocks.join('\n\n');
-
-        this.broadcast({
-          type: 'session:prompt_started',
-          promptId,
-          attachedCount,
-          attachedFullDoc,
-          text: msg.text,
-        });
-
+        const turn = this.activePrompt = new AbortController();
         try {
-          const res = await this.acp.sendPrompt(fullPrompt);
+          // A document RPC can take 15s. Stop waiting without cancelling the shared context cache.
+          const cancelled = new Promise<null>(resolve => {
+            turn.signal.addEventListener('abort', () => resolve(null), { once: true });
+          });
+          const waitFor = <T>(work: Promise<T>) => Promise.race([work, cancelled]);
+          const shouldAttachSelection = msg.attachSelection ?? this.config.attachSelection;
+          const shouldAttachFullDoc =
+            msg.attachFullDocument ?? this.config.attachFullDocument ?? true;
+
+          // 1. Fetch freshest selection right before sending prompt
+          if (shouldAttachSelection && !msg.selectionOverride) {
+            if (this.findEdaCapableSocket()) {
+              try {
+                const fresh = (await waitFor(this.invokeEdaRpc(
+                  'eda_get_selection',
+                  {},
+                  2500
+                ))) as EdaSelectionContext;
+                if (fresh && typeof fresh.selectedCount === 'number') {
+                  this.latestContext = fresh;
+                  this.broadcast({ type: 'context:updated', context: fresh });
+                }
+              } catch {
+                // fallback to cached
+              }
+            } else if (this.enableCliTransport && this.lcedaProBin) {
+              await waitFor(this.pollCliSelection(true));
+            }
+          }
+
+          const selCtx = msg.selectionOverride || this.latestContext;
+
+          // 2. Fetch freshest full schematic (all components + pin connections) or full PCB context!
+          let fullDocCtx: EdaFullDocumentContext | null = msg.fullDocumentOverride ?? null;
+          if (!turn.signal.aborted && shouldAttachFullDoc && !fullDocCtx) {
+            const prioNets = (selCtx?.primitives || [])
+              .map((p) => p.net)
+              .filter((n): n is string => Boolean(n));
+            fullDocCtx = await waitFor(this.fetchFullDocumentContext(prioNets, true));
+          }
+
+          if (turn.signal.aborted) {
+            this.broadcast({ type: 'session:prompt_finished', promptId, stopReason: 'cancelled' });
+            return;
+          }
+          const attachedCount = shouldAttachSelection && selCtx ? selCtx.selectedCount : 0;
+          const attachedFullDoc = Boolean(shouldAttachFullDoc && fullDocCtx);
+
+          const contextBlocks: string[] = [];
+          const hintKey = this.acp.sessionId || '__initial__';
+          if (!this.sessionHintSent.has(hintKey)) {
+            this.sessionHintSent.add(hintKey);
+            contextBlocks.push(
+              '[交互能力提示] 当你需要向用户询问方案选择、参数偏好或确认下一步时，可在回复末尾附带 ```acp-choices JSON 代码块（字段：title、questions[{id, question, multi, recommended, options[{label, description}]}]），\n客户端会自动渲染为可点击的方案选择卡片。'
+            );
+          }
+          if (shouldAttachSelection && selCtx) {
+            contextBlocks.push(formatSelectionContextText(selCtx, msg.explicitSelection || this.config.includeFullJson));
+          }
+          if (attachedFullDoc && fullDocCtx) {
+            contextBlocks.push(msg.explicitFullDocument
+              ? 'Full document JSON:\n' + JSON.stringify(fullDocCtx)
+              : formatFullDocumentContextText(fullDocCtx));
+          }
+          if (msg.skills?.length) {
+            contextBlocks.push('Load these explicitly requested SKILL.md files before answering:\n' +
+              JSON.stringify(msg.skills.map(({ name, path }) => ({ name, path }))));
+          }
+          const validImages = normalizePromptImages(msg.images);
+          const promptTextBody = msg.text || (validImages.length > 0 ? '请查看并分析所附图片。' : '');
+          contextBlocks.push(promptTextBody);
+
+          const fullPrompt = contextBlocks.join('\n\n');
+
+          this.telemetry.startTurn(this.acp.sessionId, promptId, promptTextBody);
+
+          this.broadcast({
+            type: 'session:prompt_started',
+            promptId,
+            attachedCount,
+            attachedFullDoc,
+            attachedImagesCount: validImages.length,
+            text: msg.text,
+          });
+          let res: { stopReason?: string };
+          if (validImages.length > 0 && this.acp.promptCapabilities?.image === false) {
+            const savedPaths = saveImagesForFallback(validImages);
+            const fallbackNote = savedPaths.map((p) => `[附图文件: ${p}]`).join('\n');
+            this.broadcast({
+              type: 'agent:log',
+              level: 'info',
+              text: `Agent 不支持原生 image 内容块，已缓存 ${savedPaths.length} 张图片到本地路径`,
+            });
+            res = await this.acp.sendPrompt(`${fullPrompt}\n\n${fallbackNote}`, turn.signal);
+          } else {
+            try {
+              res = await this.acp.sendPrompt(fullPrompt, turn.signal, validImages);
+            } catch (sendErr) {
+              const sendErrMsg = sendErr instanceof Error ? sendErr.message : String(sendErr);
+              if (validImages.length > 0 && /image|content.?block|unsupported|invalid.*type/i.test(sendErrMsg)) {
+                const savedPaths = saveImagesForFallback(validImages);
+                const fallbackNote = savedPaths.map((p) => `[附图文件: ${p}]`).join('\n');
+                this.broadcast({
+                  type: 'agent:log',
+                  level: 'warn',
+                  text: `Agent 拒绝了原生 image 内容块，已回退为本地文件引用 (${savedPaths.length} 张)`,
+                });
+                res = await this.acp.sendPrompt(`${fullPrompt}\n\n${fallbackNote}`, turn.signal);
+              } else {
+                throw sendErr;
+              }
+            }
+          }
+          this.telemetry.endTurn(this.acp.sessionId, res.stopReason === 'cancelled' ? 'cancelled' : 'completed');
           this.broadcast({
             type: 'session:prompt_finished',
             promptId,
             stopReason: res?.stopReason,
           });
         } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err);
+          this.telemetry.endTurn(this.acp.sessionId, 'failed', errMsg);
           this.broadcast({
             type: 'session:prompt_finished',
             promptId,
-            error: err instanceof Error ? err.message : String(err),
+            error: errMsg,
           });
+        } finally {
+          this.activePrompt = undefined;
         }
         return;
       }

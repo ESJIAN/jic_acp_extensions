@@ -217,6 +217,13 @@ function extractCanvasComponentInfo(prim: any): EdaComponentSummary {
   };
 }
 
+async function readList(read: () => Promise<any[] | null>): Promise<any[]> {
+  try {
+    const items = await read();
+    return Array.isArray(items) ? items : [];
+  } catch { return []; }
+}
+
 export async function collectFullDocumentContext(
   eda: any,
   prioritizeNets?: string[]
@@ -225,14 +232,13 @@ export async function collectFullDocumentContext(
   const isPcb =
     document.documentType === 'pcb' || document.documentType === 'footprint';
 
-  const netlistMap = await fetchParsedNetlist(eda, isPcb);
-
   if (!isPcb) {
     // Schematic (or Symbol) Full Context
-    const rawComps: any[] =
-      (await eda?.sch_PrimitiveComponent?.getAll?.().catch(() => [])) || [];
-    const rawWires: any[] =
-      (await eda?.sch_PrimitiveWire?.getAll?.().catch(() => [])) || [];
+    const [netlistMap, rawComps, rawWires] = await Promise.all([
+      fetchParsedNetlist(eda, false),
+      readList(() => eda?.sch_PrimitiveComponent?.getAll?.()),
+      readList(() => eda?.sch_PrimitiveWire?.getAll?.()),
+    ]);
 
     const seenDesignators = new Set<string>();
     const components: EdaComponentSummary[] = [];
@@ -297,8 +303,9 @@ export async function collectFullDocumentContext(
   }
 
   // PCB (or Footprint) Full Design Context
-  const [rawComps, rawLines, rawVias, rawPours, rawPads, rawPcbNets] =
+  const [netlistMap, rawComps, rawLines, rawVias, rawPours, rawPads, rawPcbNets] =
     await Promise.all([
+      fetchParsedNetlist(eda, true),
       eda?.pcb_PrimitiveComponent?.getAll?.().catch(() => []) ?? [],
       eda?.pcb_PrimitiveLine?.getAll?.().catch(() => []) ?? [],
       eda?.pcb_PrimitiveVia?.getAll?.().catch(() => []) ?? [],

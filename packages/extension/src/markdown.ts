@@ -1,10 +1,8 @@
 import { Marked } from 'marked';
 import DOMPurify from 'dompurify';
 
-const markedInstance = new Marked({
-  gfm: true,
-  breaks: true,
-});
+import { mediaRenderer } from './ui/images';
+import { extractAcpChoicesBlocks } from './ui/choices';
 
 const ALLOWED_TAGS = [
   'a',
@@ -106,12 +104,15 @@ function ensurePurifyHook(): void {
 export function renderRichMarkdownInto(container: HTMLElement, source: string): void {
   ensurePurifyHook();
 
+  const { cleanedMarkdown } = extractAcpChoicesBlocks(source);
+  const media = mediaRenderer();
+  const markedInstance = new Marked({ gfm: true, breaks: true, renderer: media.renderer });
   let rawHtml = '';
   try {
-    const parsed = markedInstance.parse(source);
+    const parsed = markedInstance.parse(cleanedMarkdown);
     rawHtml = typeof parsed === 'string' ? parsed : String(parsed);
   } catch {
-    container.textContent = source;
+    container.textContent = cleanedMarkdown;
     return;
   }
 
@@ -121,7 +122,9 @@ export function renderRichMarkdownInto(container: HTMLElement, source: string): 
     FORBID_TAGS: ['script', 'style', 'iframe', 'object', 'embed', 'form', 'svg', 'math'],
   });
 
+  const previous = container.querySelector('.chat-img-grid');
   container.innerHTML = cleanHtml;
+  media.mount(container, previous);
 
   // Decorate <pre><code> blocks with language header & one-click copy button
   const pres = container.querySelectorAll('pre');

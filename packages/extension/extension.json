@@ -3,7 +3,7 @@
   "uuid": "8d4c2a1b9e7f43a6b1d0c8e9f2a3b4c5",
   "displayName": "ACP Agent Bridge",
   "description": "将外部 ACP CLI Agent（如 Antigravity CLI / Codex / Claude Code / Gemini CLI）请入嘉立创EDA 专业版，默认附带原理图全量元件+连接网络或 PCB 全量信息，配合鼠标精确选区上下文与 MCP 回写画布。",
-  "version": "0.3.1",
+  "version": "0.3.10",
   "publisher": "jlc-acp-extensions",
   "engines": {
     "eda": "^2.2.0"

@@ -1,7 +1,6 @@
 node_modules/
-**/node_modules/
-node_modules/.panel-check-cache/
 dist/
+build/
 *.eext
 packages/extension/iframe/index.html
 *.tsbuildinfo
@@ -9,11 +8,11 @@ packages/extension/iframe/index.html
 .turbo/
 coverage/
 tmp/
+logs/
 *.log
 .DS_Store
 Thumbs.db
-.env
-.env.*
+.env*
 .vscode/
 .idea/
 .orca/

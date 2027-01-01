@@ -1,4 +1,6 @@
 import type { EdaFullDocumentSummary } from '@jlc-acp/protocol';
+import type { StoredChoiceBlock } from './choices';
+import type { StoredUserImage } from './images';
 
 export const SESSIONS_STORAGE_KEY = 'jlc_acp_sessions_v1';
 export const MAX_SESSIONS = 40;
@@ -34,10 +36,14 @@ export interface StoredMessage {
   timestamp: number;
   metaLabel?: string;
   attachedCount?: number;
+  badges?: string[];
+  webLinks?: import('./web-links').WebLink[];
+  images?: StoredUserImage[];
   attachedFullSummary?: EdaFullDocumentSummary | null;
   thought?: string;
   tools?: StoredToolCall[];
   plan?: StoredPlanEntry[];
+  choices?: StoredChoiceBlock[];
 }
 
 export interface SessionGroup {
@@ -78,6 +84,10 @@ export function truncateText(raw: string, maxLen = MAX_TOOL_OUTPUT_CHARS): strin
 function sanitizeMessages(messages: StoredMessage[]): StoredMessage[] {
   return messages.map((m) => ({
     ...m,
+    text: m.text.replace(/data:image\/[\w.+-]+;base64,[\w+/=]+/gi, '[图片未保存]'),
+    images: m.images
+      ?.filter((img) => img && typeof img.dataUrl === 'string' && img.dataUrl.length <= 140000)
+      .slice(0, 6),
     thought: m.thought ? truncateText(m.thought, 8000) : undefined,
     tools: m.tools?.map((t) => ({
       ...t,
@@ -174,6 +184,7 @@ export function saveSessionsState(state: SessionsStoreState): void {
           ...s,
           messages: s.messages.map((m) => ({
             ...m,
+            images: undefined,
             tools: m.tools?.map((t) => ({
               toolCallId: t.toolCallId,
               title: t.title,

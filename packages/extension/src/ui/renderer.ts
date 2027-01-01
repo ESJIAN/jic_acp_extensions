@@ -1,6 +1,13 @@
 import type { EdaFullDocumentSummary } from '@jlc-acp/protocol';
 import { renderRichMarkdownInto } from '../markdown';
 import { icons } from './icons';
+import { formatImageBytes, openImagePreview, type StoredUserImage } from './images';
+import { webPill, type WebLink } from './web-links';
+import {
+  createChoiceCardEl,
+  type ChoiceCardCallbacks,
+  type StoredChoiceBlock,
+} from './choices';
 import type { StoredMessage, StoredPlanEntry, StoredToolCall } from './sessions';
 
 export function formatMaybeJson(value: unknown): string {
@@ -21,9 +28,11 @@ export function extractToolOutput(rawOutput: unknown, content: unknown): string 
     const parts = content.map((item) => {
       if (item && typeof item === 'object') {
         const obj = item as Record<string, unknown>;
+        if (obj.type === 'image') return '';
         if (typeof obj.text === 'string') return obj.text;
         if (obj.content && typeof obj.content === 'object') {
           const inner = obj.content as Record<string, unknown>;
+          if (inner.type === 'image') return '';
           if (typeof inner.text === 'string') return inner.text;
         }
       }
@@ -94,7 +103,10 @@ export function createUserMessageEl(
   text: string,
   attachedCount = 0,
   attachedFullSummary?: EdaFullDocumentSummary | null,
-  turnIndex?: number
+  turnIndex?: number,
+  badges: string[] = [],
+  webLinks: WebLink[] = [],
+  images: StoredUserImage[] = []
 ): HTMLElement {
   const div = document.createElement('div');
   div.className = 'msg user';
@@ -126,17 +138,57 @@ export function createUserMessageEl(
       : `全局原理图(${attachedFullSummary.componentCount}元件·${attachedFullSummary.netCount}网络)`;
     pillsWrap.appendChild(p2);
   }
+  for (const label of badges) {
+    const pill = document.createElement('span');
+    pill.className = 'attached-pill';
+    pill.textContent = label;
+    pillsWrap.appendChild(pill);
+  }
+  for (const link of webLinks) pillsWrap.append(webPill(link, true));
+  if (images.length > 0) {
+    const imgPill = document.createElement('span');
+    imgPill.className = 'attached-pill';
+    imgPill.innerHTML = `${icons.image(10)}<span>${images.length}</span>`;
+    pillsWrap.appendChild(imgPill);
+  }
   if (pillsWrap.childNodes.length > 0) {
     meta.appendChild(pillsWrap);
   }
 
   // Plain-text safe user bubble (escapes HTML, preserves line breaks)
-  const body = document.createElement('div');
-  body.className = 'user-text';
-  body.textContent = text;
+  if (text) {
+    const body = document.createElement('div');
+    body.className = 'user-text';
+    body.textContent = text;
+    div.appendChild(meta);
+    div.appendChild(body);
+  } else {
+    div.appendChild(meta);
+  }
 
-  div.appendChild(meta);
-  div.appendChild(body);
+  if (images.length > 0) {
+    const grid = document.createElement('div');
+    grid.className = 'user-img-grid';
+    const previewItems = images.map((img) => ({
+      href: img.dataUrl,
+      title: img.name || '图片',
+    }));
+    images.forEach((img, index) => {
+      const tile = document.createElement('button');
+      tile.type = 'button';
+      tile.className = 'user-img-tile';
+      const dim = img.width && img.height ? `${img.width}×${img.height}` : '';
+      const sz = img.sizeBytes ? formatImageBytes(img.sizeBytes) : '';
+      tile.title = [img.name || '图片', dim, sz].filter(Boolean).join(' · ');
+      tile.onclick = () => openImagePreview(previewItems, index);
+      const imageEl = document.createElement('img');
+      imageEl.src = img.dataUrl;
+      imageEl.alt = img.name || '图片';
+      tile.appendChild(imageEl);
+      grid.appendChild(tile);
+    });
+    div.appendChild(grid);
+  }
   return div;
 }
 
@@ -160,9 +212,13 @@ export interface AssistantTurnHandle {
   upsertToolCall: (tc: StoredToolCall) => void;
   setPlan: (entries: StoredPlanEntry[]) => void;
   setBodyMarkdown: (rawText: string) => void;
+  setChoices: (blocks: StoredChoiceBlock[]) => void;
 }
 
-export function createAssistantTurn(metaLabel: string): AssistantTurnHandle {
+export function createAssistantTurn(
+  metaLabel: string,
+  choiceCallbacks?: ChoiceCardCallbacks
+): AssistantTurnHandle {
   const root = document.createElement('div');
   root.className = 'msg assistant';
 
@@ -176,8 +232,12 @@ export function createAssistantTurn(metaLabel: string): AssistantTurnHandle {
   const bodyEl = document.createElement('div');
   bodyEl.className = 'assistant-body md-body';
 
+  const choicesWrap = document.createElement('div');
+  choicesWrap.className = 'choice-cards-wrap';
+
   root.appendChild(meta);
   root.appendChild(bodyEl);
+  root.appendChild(choicesWrap);
 
   let processGroup: HTMLDetailsElement | null = null;
   let processSummaryText: HTMLElement | null = null;
@@ -244,8 +304,9 @@ export function createAssistantTurn(metaLabel: string): AssistantTurnHandle {
     }
   };
 
+  let lastThought = '';
   const setThought = (rawThought: string) => {
-    if (!rawThought) return;
+    if (!rawThought || lastThought === rawThought) return;
     hasThought = true;
     const { body } = ensureProcessGroup();
     if (!thoughtCard || !thoughtBody) {
@@ -262,6 +323,7 @@ export function createAssistantTurn(metaLabel: string): AssistantTurnHandle {
       thoughtBody = tBody;
     }
     renderRichMarkdownInto(thoughtBody, rawThought);
+    lastThought = rawThought;
   };
 
   const upsertToolCall = (tc: StoredToolCall) => {
@@ -375,12 +437,24 @@ export function createAssistantTurn(metaLabel: string): AssistantTurnHandle {
     planCard.appendChild(list);
   };
 
+  let lastBody = '';
   const setBodyMarkdown = (rawText: string) => {
+    if (lastBody === rawText) return;
     if (!rawText) {
+      lastBody = '';
       bodyEl.innerHTML = '';
       return;
     }
     renderRichMarkdownInto(bodyEl, rawText);
+    lastBody = rawText;
+  };
+
+  const setChoices = (blocks: StoredChoiceBlock[]) => {
+    choicesWrap.innerHTML = '';
+    if (!blocks || blocks.length === 0) return;
+    for (const block of blocks) {
+      choicesWrap.appendChild(createChoiceCardEl(block, choiceCallbacks));
+    }
   };
 
   return {
@@ -392,12 +466,17 @@ export function createAssistantTurn(metaLabel: string): AssistantTurnHandle {
     upsertToolCall,
     setPlan,
     setBodyMarkdown,
+    setChoices,
   };
 }
 
-export function renderStoredMessage(msg: StoredMessage, turnIndex?: number): HTMLElement {
+export function renderStoredMessage(
+  msg: StoredMessage,
+  turnIndex?: number,
+  choiceCallbacks?: ChoiceCardCallbacks
+): HTMLElement {
   if (msg.role === 'user') {
-    return createUserMessageEl(msg.text, msg.attachedCount ?? 0, msg.attachedFullSummary, turnIndex);
+    return createUserMessageEl(msg.text, msg.attachedCount ?? 0, msg.attachedFullSummary, turnIndex, msg.badges, msg.webLinks, msg.images);
   }
   if (msg.role === 'system') {
     return createSystemMessageEl(msg.text, false);
@@ -405,7 +484,7 @@ export function renderStoredMessage(msg: StoredMessage, turnIndex?: number): HTM
   if (msg.role === 'error') {
     return createSystemMessageEl(msg.text, true);
   }
-  const handle = createAssistantTurn(msg.metaLabel || 'ACP Agent');
+  const handle = createAssistantTurn(msg.metaLabel || 'ACP Agent', choiceCallbacks);
   if (msg.thought) handle.setThought(msg.thought);
   if (msg.tools && msg.tools.length > 0) {
     for (const tc of msg.tools) handle.upsertToolCall(tc);
@@ -415,5 +494,6 @@ export function renderStoredMessage(msg: StoredMessage, turnIndex?: number): HTM
   }
   if (msg.plan && msg.plan.length > 0) handle.setPlan(msg.plan);
   if (msg.text) handle.setBodyMarkdown(msg.text);
+  if (msg.choices && msg.choices.length > 0) handle.setChoices(msg.choices);
   return handle.root;
 }

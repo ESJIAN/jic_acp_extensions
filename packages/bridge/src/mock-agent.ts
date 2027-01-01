@@ -8,9 +8,16 @@ import readline from 'node:readline';
  *    - `/perm`      -> triggers ACP permission approval card
  *    - `/highlight` -> draws red indicator circles around currently selected objects in live EasyEDA Pro!
  *    - `/clear`     -> clears indicator markers on the live EasyEDA Pro canvas
+ *    - `/ask`       -> emits a multi-question acp-choices interactive proposal card
  */
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 let sessionId = 'mock-session-1';
+let currentModeId = 'default';
+const availableModes = [
+  { id: 'default', name: '默认模式 (Default)', description: '标准读写与工具调用' },
+  { id: 'plan', name: '规划模式 (Plan)', description: '仅分析与制定方案，不执行修改' },
+  { id: 'auto', name: '自动模式 (Auto)', description: '自动连续执行多步任务' },
+];
 let cancelled = false;
 let pendingPermissionResolve: ((outcome: unknown) => void) | null = null;
 let nextClientReqId = 1;
@@ -82,7 +89,9 @@ function askPermission(title: string): Promise<unknown> {
         },
         options: [
           { optionId: 'allow_once', name: '允许本次 (Allow once)', kind: 'allow_once' },
-          { optionId: 'reject_once', name: '拒绝 (Reject)', kind: 'reject_once' },
+          { optionId: 'allow_always', name: '始终允许 (Allow always)', kind: 'allow_always' },
+          { optionId: 'reject_once', name: '拒绝本次 (Reject once)', kind: 'reject_once' },
+          { optionId: 'reject_always', name: '始终拒绝 (Reject always)', kind: 'reject_always' },
         ],
       },
     });
@@ -137,7 +146,7 @@ rl.on('line', async (line) => {
       id,
       result: {
         protocolVersion: 1,
-        agentCapabilities: { loadSession: false },
+        agentCapabilities: { loadSession: false, promptCapabilities: { image: true } },
         agentInfo: {
           name: 'jlc-mock-acp-agent',
           title: 'Built-in Mock ACP Agent',
@@ -164,7 +173,51 @@ rl.on('line', async (line) => {
       id,
       result: {
         sessionId,
+        modes: {
+          currentModeId,
+          availableModes,
+        },
         _meta: { receivedMcpServers: mcpServers.length },
+      },
+    });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: 'available_commands_update',
+          availableCommands: [
+            { name: 'perm', description: '测试权限审批' },
+            { name: 'ask', description: '测试方案选择卡片' },
+          ],
+        },
+      },
+    });
+    return;
+  }
+
+  if (method === 'session/set_mode') {
+    const nextMode = String(params.modeId ?? '');
+    if (!availableModes.some((m) => m.id === nextMode)) {
+      send({
+        jsonrpc: '2.0',
+        id,
+        error: { code: -32602, message: `Unknown modeId: ${nextMode}` },
+      });
+      return;
+    }
+    currentModeId = nextMode;
+    send({ jsonrpc: '2.0', id, result: {} });
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: 'current_mode_update',
+          currentModeId,
+        },
       },
     });
     return;
@@ -173,6 +226,10 @@ rl.on('line', async (line) => {
   if (method === 'session/prompt') {
     cancelled = false;
     const promptBlocks = Array.isArray(params.prompt) ? params.prompt : [];
+    const imageBlocks = promptBlocks.filter(
+      (b): b is { type: 'image'; mimeType?: string; data?: string } =>
+        typeof b === 'object' && b !== null && (b as { type?: unknown }).type === 'image'
+    );
     const combinedText = promptBlocks
       .map((b) =>
         typeof b === 'object' && b && 'text' in b ? String((b as { text: unknown }).text) : ''
@@ -180,6 +237,22 @@ rl.on('line', async (line) => {
       .join('\n');
 
     sendThought('已收到用户指令与嘉立创EDA 专业版选区上下文，正在解析…');
+    if (imageBlocks.length > 0) {
+      const imgSummary = imageBlocks
+        .map((img) => `${img.mimeType || 'image/unknown'} (${String(img.data || '').length} chars)`)
+        .join(', ');
+      sendChunk(`Received ${imageBlocks.length} image(s): ${imgSummary}\n\n`);
+    }
+    if (combinedText.includes('/slow')) {
+      for (let i = 0; i < 6 && !cancelled; i++) {
+        sendChunk(`slow ${i + 1}/6\n`);
+        await new Promise(resolve => setTimeout(resolve, 95));
+      }
+      if (cancelled) {
+        send({ jsonrpc: '2.0', id, result: { stopReason: 'cancelled' } });
+        return;
+      }
+    }
 
     const hasContext = combinedText.includes('User Mouse-Selected Objects');
     const hasFullDoc =
@@ -277,8 +350,37 @@ rl.on('line', async (line) => {
 
     sendChunk(`- 收到指令：${userText || '(空)'}\n`);
     sendChunk(
-      `\n> 联调快捷指令：\`/perm\` 测试权限审批卡片 · \`/highlight\` 在真实画布上给选中对象画红色高亮圈 · \`/clear\` 清除画布高亮圈。也可在右上角【配置】一键切换到本机已就绪的 **Codex ACP**！\n`
+      `\n> 联调快捷指令：\`/perm\` 测试权限审批卡片 · \`/ask\` 测试方案选择卡片 · \`/highlight\` 在真实画布上给选中对象画红色高亮圈 · \`/clear\` 清除画布高亮圈。也可在右上角【配置】一键切换到本机已就绪的 **Codex ACP**！\n`
     );
+
+    if (combinedText.includes('/ask') || combinedText.includes('/choice')) {
+      const choiceSpec = {
+        title: 'PCB 布局与检查方案确认',
+        questions: [
+          {
+            id: 'q1',
+            question: '滤波电容布局采用哪种方案？',
+            multi: false,
+            recommended: 1,
+            options: [
+              { label: '方案 A：紧贴芯片电源引脚就近放置', description: '高频去耦路径最短，推荐' },
+              { label: '方案 B：统一排布在背面电源扇出区', description: '正面走线空间更宽裕' },
+            ],
+          },
+          {
+            id: 'q2',
+            question: '需要同时执行哪些检查项？',
+            multi: true,
+            options: [
+              { label: 'DRC 规则检查', description: '排查间距、线宽与过孔违规' },
+              { label: 'ERC 电气检查', description: '检查悬空引脚与电源网络冲突' },
+              { label: 'BOM 器件核对', description: '核查封装与料号完整性' },
+            ],
+          },
+        ],
+      };
+      sendChunk(`\n请确认以下方案后我再继续执行：\n\n\`\`\`acp-choices\n${JSON.stringify(choiceSpec, null, 2)}\n\`\`\`\n`);
+    }
 
     send({
       jsonrpc: '2.0',

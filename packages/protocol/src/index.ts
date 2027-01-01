@@ -10,6 +10,10 @@ export interface EdaDocumentInfo {
   rawType?: string | number;
 }
 
+export function documentKey(doc?: EdaDocumentInfo): string {
+  return doc?.uuid || JSON.stringify([doc?.projectUuid || doc?.projectName, doc?.documentType, doc?.tabId || doc?.name]);
+}
+
 export interface EdaPrimitiveContext {
   primitiveId: string;
   primitiveType: string;
@@ -158,6 +162,7 @@ export interface AgentConfig {
   attachSelection: boolean;
   attachFullDocument: boolean;
   includeFullJson: boolean;
+  autoApprovePermissions?: boolean;
   enableOfficialLcedaMcp?: boolean;
   defaultDockMode?: DockMode;
 }
@@ -177,6 +182,12 @@ export interface AgentModelOption {
   description?: string;
 }
 
+export interface AgentModeOption {
+  id: string;
+  name: string;
+  description?: string;
+}
+
 export interface BridgeStatus {
   bridgeVersion: string;
   port: number;
@@ -190,6 +201,7 @@ export interface BridgeStatus {
   attachSelection?: boolean;
   attachFullDocument?: boolean;
   includeFullJson?: boolean;
+  autoApprovePermissions?: boolean;
   enableOfficialLcedaMcp?: boolean;
   defaultDockMode?: DockMode;
   agentInfo?: {
@@ -200,6 +212,8 @@ export interface BridgeStatus {
   sessionId?: string;
   currentModelId?: string;
   availableModels?: AgentModelOption[];
+  currentModeId?: string;
+  availableModes?: AgentModeOption[];
   mcpEnabled: boolean;
   officialLcedaMcpAvailable?: boolean;
   selectionCount: number;
@@ -256,7 +270,12 @@ export type EdaRpcMethod =
   | 'eda_highlight_primitives'
   | 'eda_call_api'
   | 'eda_modify_primitives'
-  | 'eda_execute_js';
+  | 'eda_execute_js'
+  | 'eda_pcb_align_check'
+  | 'eda_pcb_route_batch'
+  | 'eda_pcb_label_fit'
+  | 'eda_pcb_capabilities'
+  | 'eda_doc_context';
 
 export interface EdaRpcRequest {
   type: 'eda:rpc_request';
@@ -274,7 +293,24 @@ export interface EdaRpcResponse {
 }
 
 /** Messages sent from EasyEDA Pro extension (or IFrame panel) to Bridge */
+export interface AgentSkill {
+  name: string;
+  description: string;
+  path: string;
+  source: string;
+  kind: 'skill';
+}
+
+export interface PromptImageAttachment {
+  name?: string;
+  mimeType: string;
+  data: string;
+}
+
 export type ClientToBridgeMessage =
+  | { type: 'skills:refresh' }
+  | { type: 'file:load_local_image'; requestId: string; path: string }
+  | { type: 'file:open_local'; path: string; revealInExplorer?: boolean }
   | { type: 'hello'; role: 'extension' | 'panel'; hasEda?: boolean; version?: string }
   | { type: 'context:update'; context: EdaSelectionContext }
   | { type: 'context:request_refresh' }
@@ -289,7 +325,9 @@ export type ClientToBridgeMessage =
       dockMode: DockMode;
     }
   | { type: 'agent:configure'; config: AgentConfig; restart?: boolean }
+  | { type: 'config:update'; config: Partial<AgentConfig> }
   | { type: 'agent:set_model'; modelId: string }
+  | { type: 'agent:set_mode'; modeId: string }
   | { type: 'agent:start' }
   | { type: 'agent:stop' }
   | { type: 'agent:new_session' }
@@ -299,9 +337,14 @@ export type ClientToBridgeMessage =
       attachSelection?: boolean;
       attachFullDocument?: boolean;
       selectionOverride?: EdaSelectionContext | null;
+      explicitSelection?: boolean;
+      explicitFullDocument?: boolean;
+      skills?: Pick<AgentSkill, 'name' | 'path'>[];
+      images?: PromptImageAttachment[];
       fullDocumentOverride?: EdaFullDocumentContext | null;
     }
   | { type: 'chat:cancel' }
+  | { type: 'prompt:cancel' }
   | {
       type: 'chat:permission_response';
       requestId: string;
@@ -313,6 +356,8 @@ export type ClientToBridgeMessage =
 
 /** Messages sent from Bridge to EasyEDA Pro extension (or IFrame panel) */
 export type BridgeToClientMessage =
+  | { type: 'agent:skills'; agent: string; skills: AgentSkill[] }
+  | { type: 'file:local_image_loaded'; requestId: string; path: string; ok: boolean; dataUrl?: string; sizeBytes?: number; error?: string }
   | { type: 'bridge:status'; status: BridgeStatus }
   | { type: 'context:updated'; context: EdaSelectionContext }
   | { type: 'full_context:summary'; summary: EdaFullDocumentSummary }
@@ -324,11 +369,13 @@ export type BridgeToClientMessage =
       promptId: string;
       attachedCount: number;
       attachedFullDoc: boolean;
+      attachedImagesCount?: number;
       text: string;
     }
   | { type: 'session:prompt_finished'; promptId: string; stopReason?: string; error?: string }
   | { type: 'session:permission_request'; payload: PermissionRequestPayload }
   | { type: 'session:permission_resolved'; requestId: string }
+  | { type: 'session:mode_changed'; currentModeId: string; availableModes?: AgentModeOption[] }
   | { type: 'agent:stderr'; text: string }
   | { type: 'agent:log'; level: 'info' | 'warn' | 'error'; text: string }
   | EdaRpcRequest;
@@ -387,7 +434,7 @@ export function formatSelectionContextText(
       '',
       'Selected Primitives JSON:',
       '```json',
-      JSON.stringify(context.primitives, null, 2),
+      JSON.stringify(context.primitives),
       '```'
     );
   }

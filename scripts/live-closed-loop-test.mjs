@@ -57,7 +57,7 @@ async function main() {
   const sessionId = guiSession.sessionId;
   console.log(`[OK] Live session: ${sessionId} (${guiSession.title})`);
 
-  console.log('\n=== [2/4] Starting v0.3.0 Bridge (CLI transport + Full Document Context) ===');
+  console.log('\n=== [2/4] Starting v0.3.10 Bridge (CLI transport + Full Document Context) ===');
   const server = new JlcAcpBridgeServer({
     port: 0,
     persistConfig: false,
@@ -71,7 +71,7 @@ async function main() {
 
   const panelWs = new WebSocket(wsUrl);
   await waitForOpen(panelWs);
-  panelWs.send(JSON.stringify({ type: 'hello', role: 'panel', hasEda: false, version: '0.3.0' }));
+  panelWs.send(JSON.stringify({ type: 'hello', role: 'panel', hasEda: false, version: '0.3.10' }));
 
   // Save user's original selection and select a SINGLE resistor (or passive component) to test single-component role deduction!
   const selSetup = invokeInSession(
@@ -238,7 +238,7 @@ async function main() {
     await server.close();
   }
 
-  console.log('\n=== ALL v0.3.0 LIVE CLOSED-LOOP TESTS PASSED ===');
+  console.log('\n=== ALL v0.3.10 LIVE CLOSED-LOOP TESTS PASSED ===');
 }
 
 main().catch((err) => {

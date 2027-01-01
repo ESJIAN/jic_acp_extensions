@@ -11,6 +11,11 @@ function svg(body: string, size = 14, className = ''): string {
 }
 
 export const icons = {
+  globe: (s = 14) => svg('<circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4" ry="10"/><path d="M2 12h20"/>', s),
+  image: (s = 14) => svg('<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/>', s),
+  previous: () => svg('<path d="m15 5-7 7 7 7"/>', 18),
+  next: () => svg('<path d="m9 5 7 7-7 7"/>', 18),
+  zoom: () => svg('<circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M7 10h6M10 7v6"/>', 18),
   // Theme icons
   moon: (s = 14) => svg('<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/>', s),
   sun: (s = 14) =>
@@ -68,6 +73,8 @@ export const icons = {
     svg('<path d="M12 5v14M5 12h14"/>', s),
   shield: (s = 14) =>
     svg('<path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>', s),
+  zap: (s = 13) =>
+    svg('<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>', s),
   chevronDown: (s = 12) =>
     svg('<path d="m6 9 6 6 6-6"/>', s),
   chevronRight: (s = 12) =>
@@ -116,6 +123,11 @@ export const icons = {
     ),
   check: (s = 13) =>
     svg('<path d="M20 6 9 17l-5-5"/>', s),
+  listChecks: (s = 14) =>
+    svg(
+      '<path d="m3 17 2 2 4-4"/><path d="m3 7 2 2 4-4"/><path d="M13 6h8"/><path d="M13 12h8"/><path d="M13 18h8"/>',
+      s
+    ),
   wrench: (s = 12) =>
     svg(
       '<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/>',
